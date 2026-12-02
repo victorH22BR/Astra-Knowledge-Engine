@@ -1,24 +1,42 @@
-from sqlalchemy import Column, Engine, Integer, MetaData, String, Table, create_engine, text
+from pathlib import Path
 
-metadata = MetaData()
-schema_version = Table(
-    "schema_version",
-    metadata,
-    Column("id", Integer, primary_key=True),
-    Column("version", String(32), nullable=False),
-)
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import Engine, create_engine, event, text
 
 
 def create_database_engine(database_url: str) -> Engine:
-    return create_engine(database_url, connect_args={"check_same_thread": False})
+    engine = create_engine(
+        database_url,
+        connect_args={"check_same_thread": False, "timeout": 10},
+    )
+
+    @event.listens_for(engine, "connect")
+    def configure_sqlite(dbapi_connection, _connection_record) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA busy_timeout=10000")
+        cursor.close()
+
+    return engine
 
 
 def initialize_database(engine: Engine) -> None:
-    metadata.create_all(engine)
-    with engine.begin() as connection:
-        exists = connection.execute(text("SELECT 1 FROM schema_version LIMIT 1")).first()
-        if exists is None:
-            connection.execute(schema_version.insert().values(id=1, version="0.1.0"))
+    if engine.dialect.name == "sqlite" and engine.url.database != ":memory:":
+        with engine.connect() as connection:
+            connection.execute(text("PRAGMA journal_mode=WAL"))
+    config = Config()
+    migration_path = Path(__file__).resolve().parents[2] / "migrations"
+    config.set_main_option("script_location", str(migration_path))
+    config.attributes["connection"] = engine.connect()
+    try:
+        command.upgrade(config, "head")
+    except Exception as exc:
+        raise RuntimeError(
+            "Database migrations failed; application startup cannot continue."
+        ) from exc
+    finally:
+        config.attributes["connection"].close()
 
 
 def check_database(engine: Engine) -> bool:

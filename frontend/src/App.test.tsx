@@ -73,14 +73,14 @@ describe("Astra dashboard", () => {
     expect(await screen.findByText("Backend unreachable")).toBeInTheDocument();
   });
 
-  it("marks future pages as not available", () => {
+  it("keeps the explorer marked as a future page", () => {
     vi.spyOn(globalThis, "fetch").mockReturnValue(new Promise(() => {}));
     render(<App />);
     fireEvent.click(
       within(
         screen.getByRole("navigation", { name: "Primary navigation" }),
       ).getByRole("button", {
-        name: "Documents",
+        name: "Knowledge Explorer",
       }),
     );
     expect(screen.getByText("Coming in a future phase.")).toBeInTheDocument();

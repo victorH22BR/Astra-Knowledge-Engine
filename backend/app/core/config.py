@@ -44,6 +44,56 @@ class Settings(BaseSettings):
         validation_alias="ASTRA_CORS_ALLOWED_ORIGINS",
     )
     request_timeout_seconds: float = Field(default=2.0, gt=0, le=10)
+    fetch_connect_timeout_seconds: float = Field(
+        default=3.0, gt=0, le=30, validation_alias="ASTRA_FETCH_CONNECT_TIMEOUT_SECONDS"
+    )
+    fetch_total_timeout_seconds: float = Field(
+        default=20.0, gt=0, le=120, validation_alias="ASTRA_FETCH_TOTAL_TIMEOUT_SECONDS"
+    )
+    max_response_bytes: int = Field(
+        default=5_000_000, gt=0, le=50_000_000, validation_alias="ASTRA_MAX_RESPONSE_BYTES"
+    )
+    max_redirects: int = Field(default=5, ge=0, le=10, validation_alias="ASTRA_MAX_REDIRECTS")
+    allowed_ports: Annotated[list[int], NoDecode] = Field(
+        default=[80, 443], validation_alias="ASTRA_ALLOWED_PORTS"
+    )
+    ingestion_user_agent: str = Field(
+        default="AstraKnowledgeEngine/0.1.0 (+local knowledge ingestion)",
+        min_length=1,
+        max_length=256,
+        validation_alias="ASTRA_INGESTION_USER_AGENT",
+    )
+    ingestion_concurrency: int = Field(
+        default=2, ge=1, le=16, validation_alias="ASTRA_INGESTION_CONCURRENCY"
+    )
+    chunk_size: int = Field(default=1200, gt=0, le=20_000, validation_alias="ASTRA_CHUNK_SIZE")
+    chunk_overlap: int = Field(default=150, ge=0, le=10_000, validation_alias="ASTRA_CHUNK_OVERLAP")
+    max_content_chars: int = Field(
+        default=2_000_000, gt=0, le=20_000_000, validation_alias="ASTRA_MAX_CONTENT_CHARS"
+    )
+    max_url_length: int = Field(
+        default=2048, gt=0, le=8192, validation_alias="ASTRA_MAX_URL_LENGTH"
+    )
+
+    @field_validator("allowed_ports", mode="before")
+    @classmethod
+    def parse_allowed_ports(cls, value: str | list[int]) -> list[int]:
+        ports = value.split(",") if isinstance(value, str) else value
+        parsed: list[int] = []
+        for port in ports:
+            try:
+                number = int(port)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "ASTRA_ALLOWED_PORTS must be a comma-separated list of ports"
+                ) from exc
+            if not 1 <= number <= 65535:
+                raise ValueError("ASTRA_ALLOWED_PORTS entries must be between 1 and 65535")
+            if number not in parsed:
+                parsed.append(number)
+        if not parsed:
+            raise ValueError("ASTRA_ALLOWED_PORTS must contain at least one port")
+        return parsed
 
     @field_validator("cors_allowed_origins", mode="before")
     @classmethod
@@ -101,6 +151,8 @@ class Settings(BaseSettings):
     def normalize_ollama_url(self) -> Self:
         if self.ollama_url is None:
             self.ollama_url = self.ollama_host
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError("ASTRA_CHUNK_OVERLAP must be smaller than ASTRA_CHUNK_SIZE")
         return self
 
     def validate_storage(self) -> None:

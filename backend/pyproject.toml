@@ -4,11 +4,16 @@ dynamic = ["version"]
 description = "Local-first knowledge platform foundation"
 requires-python = ">=3.12"
 dependencies = [
+    "alembic==1.20.1",
+    "beautifulsoup4==4.15.0",
+    "charset-normalizer==3.5.3",
     "fastapi==0.115.12",
+    "httpcore==1.0.9",
     "httpx==0.28.1",
+    "lxml==6.2.1",
     "pydantic==2.14.4",
     "pydantic-settings==2.8.1",
-    "sqlalchemy==2.0.40",
+    "sqlalchemy==2.0.58",
     "uvicorn[standard]==0.34.0",
 ]
 

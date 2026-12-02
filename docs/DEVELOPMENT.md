@@ -23,12 +23,12 @@ The backend reads only process variables unless `ASTRA_ENV_FILE` explicitly name
 - `make lint` runs Ruff checks and formatting validation, ESLint, and Prettier validation.
 - `make build` runs the strict TypeScript check and Vite production build.
 
-Backend tests use per-test temporary directories and mock HTTP health requests; they do not depend on host NVMe paths or network services.
+Backend tests use temporary directories and SQLite databases, injected DNS resolvers and HTTP transports, and checked-in HTML fixtures. They do not use real DNS/network services or `/mnt/jogos`.
 
 ## Conventions
 
-Keep configuration, database logic, API schemas, routes, and service checks separated. Reduce dependency errors to safe public details. Keep frontend API assumptions limited to the public health response. Do not add unimplemented future-phase features as stubs.
+Keep configuration, database logic, API schemas, routes, and service logic separated. Reduce fetch errors to safe public details; never log full URLs or resolved addresses. Treat extracted content as untrusted text in the UI. Do not add unimplemented future-phase features as stubs.
 
 ## Adding configuration
 
-Add validated environment fields in `backend/app/core/config.py`, document them in `.env.example` and `docs/STORAGE.md`, and update Compose's explicit container mapping where applicable. Add configuration tests for invalid and valid values.
+Add validated environment fields in `backend/app/core/config.py`, document them in `.env.example` and `docs/STORAGE.md`, and update Compose's explicit container mapping where applicable. Add configuration tests for invalid and valid values. Ingestion settings and defaults are listed in [INGESTION.md](INGESTION.md).

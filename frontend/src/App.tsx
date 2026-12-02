@@ -11,6 +11,8 @@ import {
   X,
 } from "lucide-react";
 import HealthPanel from "./components/HealthPanel";
+import DocumentsPage from "./components/DocumentsPage";
+import SourcesPage from "./components/SourcesPage";
 
 const navigation = [
   { label: "Overview", icon: LayoutDashboard },
@@ -134,6 +136,10 @@ export default function App() {
               </section>
               <HealthPanel />
             </>
+          ) : activePage === "Knowledge Sources" ? (
+            <SourcesPage />
+          ) : activePage === "Documents" ? (
+            <DocumentsPage />
           ) : (
             <section className="panel max-w-2xl">
               <p className="text-xs font-semibold uppercase tracking-[0.14em] text-accent">

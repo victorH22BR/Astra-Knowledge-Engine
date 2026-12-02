@@ -9,6 +9,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv export --locked --no-dev --no-emit-project --format requirements-txt --output-file requirements.txt
 RUN uv pip install --system --no-cache -r requirements.txt
 COPY app ./app
+COPY migrations ./migrations
 
 FROM python:3.12.9-slim-bookworm
 ARG ASTRA_UID=1000
@@ -27,6 +28,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY --from=builder /usr/local /usr/local
 COPY --from=builder /build/app ./app
+COPY --from=builder /build/migrations ./migrations
 RUN mkdir -p /app/data/knowledge /app/data/documents /app/data/database \
     /app/data/logs /app/data/cache /app/data/backups \
     && groupadd --gid "${ASTRA_GID}" astra \

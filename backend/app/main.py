@@ -7,10 +7,12 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
 from app.api.health import router
+from app.api.knowledge import router as knowledge_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
 from app.db.database import create_database_engine, initialize_database
+from app.services.ingestion import IngestionManager
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -26,9 +28,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         initialize_database(engine)
         app.state.engine = engine
         app.state.settings = app_settings
+        ingestion_manager = IngestionManager(engine, app_settings)
+        app.state.ingestion_manager = ingestion_manager
+        await ingestion_manager.recover_interrupted()
         logging.getLogger(__name__).info("Application startup complete")
-        yield
-        engine.dispose()
+        try:
+            yield
+        finally:
+            await ingestion_manager.shutdown()
+            engine.dispose()
 
     application = FastAPI(title="Astra Knowledge Engine", version=__version__, lifespan=lifespan)
     application.state.settings = app_settings
@@ -36,7 +44,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=app_settings.cors_allowed_origins,
         allow_credentials=False,
-        allow_methods=["GET"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
         allow_headers=["Accept", "Content-Type", "X-Request-ID"],
     )
 
@@ -61,6 +69,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return response
 
     application.include_router(router)
+    application.include_router(knowledge_router)
     register_exception_handlers(application)
     return application
 
