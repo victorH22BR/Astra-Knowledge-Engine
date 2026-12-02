@@ -10,7 +10,21 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.database import create_database_engine, initialize_database
-from app.db.models import Chunk, Document, Source
+from app.db.models import (
+    Chunk,
+    Document,
+    EmbeddingConfiguration,
+    IndexingControl,
+    IndexingRun,
+    Source,
+    VectorCleanupOutbox,
+)
+from app.services.migration_persistence import (
+    MigrationItemInput,
+    acquire_embedding_migration_lease,
+    create_embedding_migration,
+    create_embedding_migration_items,
+)
 
 
 def test_fresh_database_migrates_idempotently_and_enables_sqlite_pragmas(tmp_path):
@@ -32,6 +46,10 @@ def test_fresh_database_migrates_idempotently_and_enables_sqlite_pragmas(tmp_pat
             "indexing_run_items",
             "document_index_states",
             "vector_cleanup_outbox",
+            "embedding_migrations",
+            "embedding_migration_items",
+            "document_change_events",
+            "document_vector_work_claims",
             "alembic_version",
         } <= set(inspect(engine).get_table_names())
         with engine.connect() as connection:
@@ -40,7 +58,7 @@ def test_fresh_database_migrates_idempotently_and_enables_sqlite_pragmas(tmp_pat
             assert connection.execute(text("PRAGMA journal_mode")).scalar_one() == "wal"
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0002_phase2"
+                == "0004_phase2b_persistence_guards"
             )
     finally:
         engine.dispose()
@@ -64,7 +82,7 @@ def test_phase_zero_database_upgrades_without_losing_schema_version_data(tmp_pat
             )
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0002_phase2"
+                == "0004_phase2b_persistence_guards"
             )
     finally:
         engine.dispose()
@@ -132,8 +150,187 @@ def test_phase_one_database_upgrades_without_losing_documents_and_chunks(tmp_pat
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0002_phase2"
+                == "0004_phase2b_persistence_guards"
             )
+    finally:
+        engine.dispose()
+
+
+def test_phase_two_database_upgrades_without_losing_indexing_data(tmp_path):
+    database_path = tmp_path / "phase2.db"
+    engine = create_database_engine(f"sqlite:///{database_path}")
+    try:
+        config = Config()
+        config.set_main_option(
+            "script_location", str(Path(__file__).resolve().parents[1] / "migrations")
+        )
+        config.attributes["connection"] = engine.connect()
+        try:
+            command.upgrade(config, "0002_phase2")
+        finally:
+            config.attributes["connection"].close()
+
+        with Session(engine) as session, session.begin():
+            configuration = EmbeddingConfiguration(
+                configuration_id="phase2-config",
+                collection_name="phase2-collection",
+                configuration_json='{"phase":2}',
+                model_name="model",
+                model_digest="digest",
+                vector_dimension=3,
+                prefix_strategy="test_v1",
+                lifecycle_state="active",
+            )
+            session.add(configuration)
+            session.flush()
+            session.add(
+                IndexingControl(
+                    id="active",
+                    active_configuration_id=configuration.configuration_id,
+                )
+            )
+            session.add(
+                IndexingRun(
+                    id="phase2-run",
+                    kind="batch",
+                    status="succeeded",
+                    configuration_id=configuration.configuration_id,
+                    selected_documents=2,
+                    generated_chunks=3,
+                    reused_chunks=1,
+                    skipped_chunks=0,
+                    indexed_chunks=3,
+                    failed_chunks=0,
+                    reset_attempts_requested=False,
+                )
+            )
+            session.add(
+                VectorCleanupOutbox(
+                    id="phase2-outbox",
+                    document_id_snapshot="deleted-document",
+                    attempt_count=1,
+                    created_at=datetime(2025, 1, 1, tzinfo=UTC),
+                    next_attempt_at=datetime(2025, 1, 1, tzinfo=UTC),
+                )
+            )
+
+        initialize_database(engine)
+        with Session(engine) as session:
+            assert session.get(IndexingControl, "active").active_configuration_id == "phase2-config"
+            run = session.get(IndexingRun, "phase2-run")
+            assert (run.selected_documents, run.indexed_chunks, run.status) == (2, 3, "succeeded")
+            outbox = session.get(VectorCleanupOutbox, "phase2-outbox")
+            assert outbox.document_id_snapshot == "deleted-document"
+        with engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0004_phase2b_persistence_guards"
+            )
+            assert (
+                connection.execute(text("SELECT COUNT(*) FROM embedding_migrations")).scalar_one()
+                == 0
+            )
+    finally:
+        engine.dispose()
+
+
+def test_phase_2b_guards_upgrade_preserves_migration_items_and_reconciles_counts(tmp_path):
+    database_path = tmp_path / "phase2b-existing.db"
+    engine = create_database_engine(f"sqlite:///{database_path}")
+    try:
+        config = Config()
+        config.set_main_option(
+            "script_location", str(Path(__file__).resolve().parents[1] / "migrations")
+        )
+        config.attributes["connection"] = engine.connect()
+        try:
+            command.upgrade(config, "0003_phase2b_persistence")
+        finally:
+            config.attributes["connection"].close()
+
+        with Session(engine) as session, session.begin():
+            configuration = EmbeddingConfiguration(
+                configuration_id="upgrade-source",
+                collection_name="upgrade-source-collection",
+                configuration_json='{"source":true}',
+                model_name="source",
+                model_digest="source-digest",
+                vector_dimension=3,
+                prefix_strategy="test_v1",
+                lifecycle_state="active",
+            )
+            session.add(configuration)
+            session.flush()
+            session.add(
+                IndexingControl(
+                    id="active",
+                    active_configuration_id=configuration.configuration_id,
+                )
+            )
+
+        migration = create_embedding_migration(engine, "target")
+        lease = acquire_embedding_migration_lease(
+            engine, migration.id, "upgrade-worker", lease_seconds=60
+        )
+        assert lease is not None
+        item = create_embedding_migration_items(
+            engine,
+            migration.id,
+            [
+                MigrationItemInput(
+                    document_id_snapshot="upgrade-document",
+                    phase="snapshot",
+                    document_version=1,
+                    content_hash="d" * 64,
+                    snapshot_generation=0,
+                )
+            ],
+            expected_lease_owner="upgrade-worker",
+            expected_fencing_token=lease.fencing_token,
+        )[0]
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE embedding_migrations SET snapshot_items_total=19, "
+                    "snapshot_items_done=18 WHERE id=:migration_id"
+                ),
+                {"migration_id": migration.id},
+            )
+
+        initialize_database(engine)
+        with engine.connect() as connection:
+            assert connection.execute(
+                text(
+                    "SELECT snapshot_items_total, snapshot_items_done "
+                    "FROM embedding_migrations WHERE id=:migration_id"
+                ),
+                {"migration_id": migration.id},
+            ).one() == (1, 0)
+            assert (
+                connection.execute(
+                    text("SELECT id FROM embedding_migration_items WHERE id=:item_id"),
+                    {"item_id": item.id},
+                ).scalar_one()
+                == item.id
+            )
+            migration_foreign_key = next(
+                row
+                for row in connection.execute(
+                    text("PRAGMA foreign_key_list(embedding_migration_items)")
+                ).mappings()
+                if row["table"] == "embedding_migrations"
+            )
+            assert migration_foreign_key["on_delete"] == "RESTRICT"
+            assert (
+                connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+                == "0004_phase2b_persistence_guards"
+            )
+        with pytest.raises(IntegrityError):
+            with engine.begin() as connection:
+                connection.execute(
+                    text("DELETE FROM embedding_migrations WHERE id=:migration_id"),
+                    {"migration_id": migration.id},
+                )
     finally:
         engine.dispose()
 
