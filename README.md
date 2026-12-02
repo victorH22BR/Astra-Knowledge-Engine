@@ -1,8 +1,8 @@
 # Astra Knowledge Engine
 
-Astra is a local-first knowledge platform. Phase 0 provides the FastAPI service, SQLite, health monitoring, and the dashboard shell. Phase 1 adds explicit public-web-page ingestion: register sources or submit one-time URLs, then review extracted documents and their deterministic chunks in the dashboard.
+Astra is a local-first knowledge platform. Phase 0 provides the FastAPI service, SQLite, health monitoring, and the dashboard shell. Phase 1 adds explicit public-web-page ingestion. Phase 2A indexes persisted chunks into local Qdrant collections using a dedicated Ollama embedding model; Phase 2B model migration and Phase 3 retrieval are not implemented.
 
-Ingestion does not crawl links. Embeddings, Qdrant indexing, semantic search, chat, and other Phase 2 features are not implemented. Overview continues to show service health; AI Assistant, Settings, and other unimplemented destinations remain marked as coming in a future phase.
+Ingestion does not crawl links. Indexing never fetches URLs and does not provide semantic search, chat, or retrieval. The indexing dashboard supports status, single-document and batch indexing, retry, and reconciliation. The Overview continues to show service health; AI Assistant and other unimplemented destinations remain marked as coming in a future phase.
 
 ## Requirements
 
@@ -50,7 +50,7 @@ Inspect the resolved configuration without starting services:
 docker compose --env-file .env.example config
 ```
 
-Qdrant and the backend publish only on loopback. Qdrant is retained for later RAG integration; Phase 1 does not generate embeddings or index chunks.
+Qdrant and the backend publish only on loopback. Compose uses Qdrant server `v1.13.4`; the backend pins the official `qdrant-client==1.13.3` SDK. Phase 2A uses separate collections for each full embedding configuration. Ollama must already have the configured embedding model installed; Astra never downloads or updates it automatically.
 
 ## Tests, lint, and build
 
@@ -64,12 +64,12 @@ Backend ingestion tests use temporary SQLite databases, injected DNS resolvers a
 
 ## Documentation and layout
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), [docs/STORAGE.md](docs/STORAGE.md), and [docs/INGESTION.md](docs/INGESTION.md).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), [docs/STORAGE.md](docs/STORAGE.md), [docs/INGESTION.md](docs/INGESTION.md), and [docs/INDEXING.md](docs/INDEXING.md).
 
 ```text
 backend/app/       FastAPI app, configuration, database, API, and ingestion services
 backend/migrations/ Alembic migrations for the SQLite schema
 backend/tests/     pytest coverage and HTML fixtures
 frontend/src/      React dashboard, knowledge pages, and UI tests
-docs/              Architecture, development, storage, and ingestion guides
+docs/              Architecture, development, storage, ingestion, and indexing guides
 ```

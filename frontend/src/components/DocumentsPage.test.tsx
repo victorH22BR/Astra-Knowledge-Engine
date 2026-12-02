@@ -90,6 +90,11 @@ describe("DocumentsPage", () => {
       if (url.pathname === "/api/documents") return jsonResponse(documentPage);
       if (url.pathname === `/api/documents/${summary.id}`)
         return jsonResponse(detail);
+      if (url.pathname === `/api/indexing/documents/${summary.id}`)
+        return jsonResponse(
+          { run_id: "index-run", selected_documents: 1 },
+          202,
+        );
       if (url.pathname.endsWith("/chunks")) {
         return jsonResponse({ items: [chunk], total: 1, limit: 20, offset: 0 });
       }
@@ -116,6 +121,10 @@ describe("DocumentsPage", () => {
     expect(extracted).toBeInTheDocument();
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
     expect(screen.getByText("javascript:alert(1)")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Index document" }));
+    expect(
+      await screen.findByText("Indexing run started: index-run"),
+    ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Load chunks" }),
     ).toBeInTheDocument();

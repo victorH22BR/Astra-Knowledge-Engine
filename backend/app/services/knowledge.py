@@ -30,6 +30,7 @@ from app.schemas.knowledge import (
     SourceRead,
     SourceUpdate,
 )
+from app.services.indexing_persistence import schedule_vector_cleanup
 from app.services.url_security import URLSecurityError, normalize_url, validate_url_syntax
 
 
@@ -184,6 +185,11 @@ def delete_source(engine: Engine, source_id: str, *, delete_documents: bool) -> 
                 {"existing_run_id": active_run.id},
             )
         if delete_documents:
+            document_ids = session.scalars(
+                select(Document.id).where(Document.source_id == source_id)
+            ).all()
+            for document_id in document_ids:
+                schedule_vector_cleanup(session, document_id)
             session.execute(delete(Document).where(Document.source_id == source_id))
         session.delete(source)
 
@@ -338,4 +344,5 @@ def delete_document(engine: Engine, document_id: str) -> None:
         document = session.get(Document, document_id)
         if document is None:
             raise APIError(404, "not_found", "Document not found.")
+        schedule_vector_cleanup(session, document.id)
         session.delete(document)

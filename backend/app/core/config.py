@@ -21,8 +21,11 @@ class Settings(BaseSettings):
     ollama_host: str | None = Field(default=None, validation_alias="OLLAMA_HOST")
     ollama_models: Path | None = Field(default=None, validation_alias="OLLAMA_MODELS")
     ollama_model: str | None = Field(default=None, validation_alias="OLLAMA_MODEL")
-    ollama_embedding_model: str | None = Field(
-        default=None, validation_alias="OLLAMA_EMBEDDING_MODEL"
+    ollama_embedding_model: str = Field(
+        default="nomic-embed-text",
+        min_length=1,
+        max_length=128,
+        validation_alias=AliasChoices("ASTRA_EMBEDDING_MODEL", "OLLAMA_EMBEDDING_MODEL"),
     )
     knowledge_dir: Path | None = Field(default=None, validation_alias="KNOWLEDGE_DIR")
     documents_dir: Path | None = Field(default=None, validation_alias="DOCUMENTS_DIR")
@@ -73,6 +76,30 @@ class Settings(BaseSettings):
     )
     max_url_length: int = Field(
         default=2048, gt=0, le=8192, validation_alias="ASTRA_MAX_URL_LENGTH"
+    )
+    indexing_concurrency: int = Field(
+        default=1, ge=1, le=8, validation_alias="ASTRA_INDEXING_CONCURRENCY"
+    )
+    embedding_batch_size: int = Field(
+        default=4, ge=1, le=32, validation_alias="ASTRA_EMBEDDING_BATCH_SIZE"
+    )
+    embedding_timeout_seconds: float = Field(
+        default=180, gt=0, le=600, validation_alias="ASTRA_EMBEDDING_TIMEOUT_SECONDS"
+    )
+    qdrant_timeout_seconds: float = Field(
+        default=10, gt=0, le=120, validation_alias="ASTRA_QDRANT_TIMEOUT_SECONDS"
+    )
+    indexing_max_documents: int = Field(
+        default=25, ge=1, le=500, validation_alias="ASTRA_INDEXING_MAX_DOCUMENTS"
+    )
+    indexing_max_attempts: int = Field(
+        default=3, ge=1, le=10, validation_alias="ASTRA_INDEXING_MAX_ATTEMPTS"
+    )
+    indexing_status_cache_seconds: float = Field(
+        default=5, gt=0, le=60, validation_alias="ASTRA_INDEXING_STATUS_CACHE_SECONDS"
+    )
+    indexing_cleanup_interval_seconds: float = Field(
+        default=5, gt=0, le=300, validation_alias="ASTRA_INDEXING_CLEANUP_INTERVAL_SECONDS"
     )
 
     @field_validator("allowed_ports", mode="before")

@@ -7,11 +7,13 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
 from app.api.health import router
+from app.api.indexing import router as indexing_router
 from app.api.knowledge import router as knowledge_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
 from app.db.database import create_database_engine, initialize_database
+from app.services.indexing import IndexingManager
 from app.services.ingestion import IngestionManager
 
 
@@ -31,10 +33,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ingestion_manager = IngestionManager(engine, app_settings)
         app.state.ingestion_manager = ingestion_manager
         await ingestion_manager.recover_interrupted()
+        indexing_manager = IndexingManager(engine, app_settings)
+        app.state.indexing_manager = indexing_manager
+        await indexing_manager.recover_interrupted()
+        await indexing_manager.start_cleanup_worker()
         logging.getLogger(__name__).info("Application startup complete")
         try:
             yield
         finally:
+            await indexing_manager.shutdown()
             await ingestion_manager.shutdown()
             engine.dispose()
 
@@ -70,6 +77,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     application.include_router(router)
     application.include_router(knowledge_router)
+    application.include_router(indexing_router)
     register_exception_handlers(application)
     return application
 

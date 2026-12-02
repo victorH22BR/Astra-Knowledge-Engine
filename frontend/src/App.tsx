@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   BookOpen,
   Boxes,
+  Database,
   FileText,
   LayoutDashboard,
   Menu,
@@ -12,12 +13,14 @@ import {
 } from "lucide-react";
 import HealthPanel from "./components/HealthPanel";
 import DocumentsPage from "./components/DocumentsPage";
+import IndexingPage from "./components/IndexingPage";
 import SourcesPage from "./components/SourcesPage";
 
 const navigation = [
   { label: "Overview", icon: LayoutDashboard },
   { label: "Knowledge Sources", icon: Network },
   { label: "Documents", icon: FileText },
+  { label: "Indexing", icon: Database },
   { label: "Knowledge Explorer", icon: Boxes },
   { label: "AI Assistant", icon: Sparkles },
   { label: "Settings", icon: Settings },
@@ -140,6 +143,8 @@ export default function App() {
             <SourcesPage />
           ) : activePage === "Documents" ? (
             <DocumentsPage />
+          ) : activePage === "Indexing" ? (
+            <IndexingPage />
           ) : (
             <section className="panel max-w-2xl">
               <p className="text-xs font-semibold uppercase tracking-[0.14em] text-accent">

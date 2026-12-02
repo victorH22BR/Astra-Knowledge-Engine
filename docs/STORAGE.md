@@ -7,8 +7,8 @@
 | `ASTRA_AI_HOME`                       | Host's Astra root; validated by local backend                           | `/app/data` in backend                                                   |
 | `OLLAMA_HOST`                         | Host Ollama HTTP API URL                                                | Set by the host Ollama systemd drop-in; backend uses mapped host gateway |
 | `OLLAMA_MODELS`                       | Ollama-managed models directory; read-only validation only when set     | Never mounted in Astra containers                                        |
-| `OLLAMA_MODEL`                        | Future default generation model                                         | Not used in Phase 1                                                      |
-| `OLLAMA_EMBEDDING_MODEL`              | Future default embedding model                                          | Not used in Phase 1                                                      |
+| `OLLAMA_MODEL`                        | Default generation model (`qwen3.5:9b`) for future assistant features   | Not used for embeddings                                                  |
+| `ASTRA_EMBEDDING_MODEL`               | Dedicated indexing model (default `nomic-embed-text`)                   | Passed through to backend                                                |
 | `KNOWLEDGE_DIR`                       | Knowledge storage location                                              | `/app/data/knowledge`                                                    |
 | `DOCUMENTS_DIR`                       | Configured documents directory (ingestion stores text in SQLite)        | `/app/data/documents`                                                    |
 | `QDRANT_STORAGE`                      | Qdrant's persistent host data location                                  | `/qdrant/storage` in Qdrant only                                         |
@@ -28,6 +28,14 @@
 | `ASTRA_CHUNK_SIZE`                    | Chunk target size in characters (default 1,200; maximum 20,000)         | Passed through to backend                                                |
 | `ASTRA_CHUNK_OVERLAP`                 | Chunk overlap in characters (default 150; less than chunk size)         | Passed through to backend                                                |
 | `ASTRA_MAX_CONTENT_CHARS`             | Maximum normalized document content (default 2,000,000; max 20,000,000) | Passed through to backend                                                |
+| `ASTRA_INDEXING_CONCURRENCY`          | Active indexing runs (default 1; maximum 8)                             | Passed through to backend                                                |
+| `ASTRA_EMBEDDING_BATCH_SIZE`          | Chunks per Ollama embed call (default 4; maximum 32)                    | Passed through to backend                                                |
+| `ASTRA_EMBEDDING_TIMEOUT_SECONDS`     | Ollama embedding request timeout (default 180; maximum 600)             | Passed through to backend                                                |
+| `ASTRA_QDRANT_TIMEOUT_SECONDS`        | Qdrant SDK request timeout (default 10; maximum 120)                    | Passed through to backend                                                |
+| `ASTRA_INDEXING_MAX_DOCUMENTS`        | Documents selected per batch/retry run (default 25; maximum 500)        | Passed through to backend                                                |
+| `ASTRA_INDEXING_MAX_ATTEMPTS`         | Attempts for one document/configuration (default 3; maximum 10)         | Passed through to backend                                                |
+| `ASTRA_INDEXING_STATUS_CACHE_SECONDS` | Model and status cache lifetime (default 5; maximum 60)                 | Passed through to backend                                                |
+| `ASTRA_INDEXING_CLEANUP_INTERVAL_SECONDS` | Vector deletion outbox retry interval (default 5; maximum 300)       | Passed through to backend                                                |
 | `REQUEST_TIMEOUT_SECONDS`             | Health-check timeout (default 2; maximum 10)                            | Backend process setting                                                  |
 | `ASTRA_QDRANT_URL`                    | Optional Qdrant HTTP URL override                                       | `http://qdrant:6333` in Compose                                          |
 | `ASTRA_OLLAMA_URL`                    | Optional Ollama HTTP URL override                                       | `http://host.docker.internal:11434` mapped to `172.21.0.1` in Compose    |
@@ -36,7 +44,7 @@
 | `BACKEND_PORT`, `QDRANT_PORT`         | Optional loopback-published host ports                                  | Container ports remain fixed                                             |
 | `VITE_API_BASE_URL`                   | Frontend API path/base URL                                              | Vite build/dev setting                                                   |
 
-The backend validates that its configured storage directories exist, are absolute and readable, and are writable where Astra stores data. It does not create missing host directories. `OLLAMA_MODELS` is checked for readability only when provided and is never written to. The `DOCUMENTS_DIR` setting remains part of the Phase 0 storage contract; Phase 1 stores extracted text and chunks in SQLite and does not write fetched bytes or document files to disk.
+The backend validates that its configured storage directories exist, are absolute and readable, and are writable where Astra stores data. It does not create missing host directories. `OLLAMA_MODELS` is checked for readability only when provided and is never written to or mounted. Phase 1 stores extracted text and chunks in SQLite; Phase 2A stores derived vectors in Qdrant.
 
 ## Host and container paths
 

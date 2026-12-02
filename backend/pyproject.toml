@@ -13,6 +13,7 @@ dependencies = [
     "lxml==6.2.1",
     "pydantic==2.14.4",
     "pydantic-settings==2.8.1",
+    "qdrant-client==1.13.3",
     "sqlalchemy==2.0.58",
     "uvicorn[standard]==0.34.0",
 ]

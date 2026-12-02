@@ -4,7 +4,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import Chunk, Document, IngestionRun, Source
+from app.db.models import Chunk, Document, IngestionRun, Source, VectorCleanupOutbox
 from app.services.fetcher import URLFetcher
 
 
@@ -170,6 +170,8 @@ def test_source_deletion_preserves_or_removes_its_documents(client):
     detached = client.get(f"/api/documents/{document_id}")
     assert detached.status_code == 200
     assert detached.json()["source_id"] is None
+    with Session(client.app.state.engine) as session:
+        assert session.query(VectorCleanupOutbox).count() == 0
 
     install_fake_fetcher(
         client,
@@ -190,6 +192,13 @@ def test_source_deletion_preserves_or_removes_its_documents(client):
         == 204
     )
     assert client.get(f"/api/documents/{second_document_id}").status_code == 404
+    with Session(client.app.state.engine) as session:
+        cleanup = (
+            session.query(VectorCleanupOutbox)
+            .filter_by(document_id_snapshot=second_document_id)
+            .one()
+        )
+        assert cleanup.processed_at is None
 
 
 def test_run_conflict_and_active_source_delete_return_existing_run_id(client):
@@ -238,3 +247,44 @@ def test_document_delete_cascades_chunks(client):
     with Session(engine) as session:
         assert session.scalar(select(Document).where(Document.id == document_id)) is None
         assert session.scalar(select(Chunk).where(Chunk.document_id == document_id)) is None
+        cleanup = (
+            session.query(VectorCleanupOutbox).filter_by(document_id_snapshot=document_id).one()
+        )
+        assert cleanup.processed_at is None
+
+
+def test_indexing_api_validates_missing_documents_and_returns_empty_runs(client, monkeypatch):
+    missing = client.post("/api/indexing/documents/not-a-document")
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "not_found"
+
+    batch = client.post("/api/indexing/batch")
+    assert batch.status_code == 202
+    assert batch.json()["selected_documents"] == 0
+
+    retry = client.post("/api/indexing/retry", json={"reset_attempts": False})
+    assert retry.status_code == 202
+    assert retry.json()["selected_documents"] == 0
+    assert client.post("/api/indexing/retry").status_code == 202
+    reconcile_calls = []
+
+    async def reconcile(*, dry_run):
+        reconcile_calls.append(dry_run)
+        return {
+            "run_id": "reconcile-run",
+            "dry_run": dry_run,
+            "collections_checked": 0,
+            "points_checked": 0,
+            "orphaned_points": 0,
+            "stale_version_points": 0,
+            "missing_vectors": 0,
+            "registry_inconsistencies": [],
+            "repaired_points": 0,
+            "requeued_documents": 0,
+        }
+
+    monkeypatch.setattr(client.app.state.indexing_manager, "reconcile", reconcile)
+    assert client.post("/api/indexing/reconcile").status_code == 200
+    assert reconcile_calls == [True]
+    assert client.get("/api/indexing/runs/missing-run").status_code == 404
+    assert client.post("/api/indexing/retry", json={"unknown": True}).status_code == 422

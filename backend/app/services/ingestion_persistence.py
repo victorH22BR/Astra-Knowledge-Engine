@@ -20,6 +20,7 @@ from app.db.models import (
 from app.services.chunker import ChunkResult
 from app.services.extractor import ExtractedContent
 from app.services.fetcher import FetchedPage
+from app.services.indexing_persistence import mark_states_for_document_mutation
 from app.services.url_security import normalize_url, validate_url_syntax
 
 
@@ -266,6 +267,7 @@ def persist_ingestion_result(
             document.updated_at = utc_now()
             if source:
                 document.source_id = source.id
+            mark_states_for_document_mutation(session, document)
             chunks_created = len(chunks)
         else:
             duplicate_document = session.scalar(
@@ -297,6 +299,7 @@ def persist_ingestion_result(
                 )
                 session.add(document)
                 session.flush()
+                mark_states_for_document_mutation(session, document)
                 chunks_created = len(chunks)
 
         if chunks_created:

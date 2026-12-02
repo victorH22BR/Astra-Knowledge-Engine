@@ -12,6 +12,7 @@ import {
   listDocuments,
   listSources,
 } from "../api/knowledge";
+import { indexDocument } from "../api/indexing";
 import type {
   Chunk,
   DocumentDetail,
@@ -64,6 +65,9 @@ export default function DocumentsPage() {
   const [chunksError, setChunksError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<DocumentDetail | null>(null);
   const [actionError, setActionError] = useState("");
+  const [indexingBusy, setIndexingBusy] = useState(false);
+  const [indexingMessage, setIndexingMessage] = useState("");
+  const [indexingError, setIndexingError] = useState("");
   const chunksAbort = useRef<AbortController | null>(null);
 
   const loadDocuments = useCallback(
@@ -191,6 +195,21 @@ export default function DocumentsPage() {
       await loadDocuments();
     } catch (error) {
       setActionError(messageOf(error));
+    }
+  }
+
+  async function handleIndexDocument() {
+    if (!detail) return;
+    setIndexingBusy(true);
+    setIndexingError("");
+    setIndexingMessage("");
+    try {
+      const run = await indexDocument(detail.id);
+      setIndexingMessage(`Indexing run started: ${run.run_id}`);
+    } catch (error) {
+      setIndexingError(messageOf(error));
+    } finally {
+      setIndexingBusy(false);
     }
   }
 
@@ -567,13 +586,33 @@ export default function DocumentsPage() {
                 )}
               </div>
               <div className="mt-6 border-t border-slate-100 pt-4">
-                <button
-                  className="rounded-lg border border-rose-300 px-3 py-2 text-sm font-medium text-rose-700"
-                  onClick={() => setDeleteTarget(detail)}
-                  type="button"
-                >
-                  Delete document
-                </button>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    className="rounded-lg bg-accent px-3 py-2 text-sm font-medium text-white disabled:opacity-50"
+                    disabled={indexingBusy}
+                    onClick={() => void handleIndexDocument()}
+                    type="button"
+                  >
+                    {indexingBusy ? "Starting indexing…" : "Index document"}
+                  </button>
+                  <button
+                    className="rounded-lg border border-rose-300 px-3 py-2 text-sm font-medium text-rose-700"
+                    onClick={() => setDeleteTarget(detail)}
+                    type="button"
+                  >
+                    Delete document
+                  </button>
+                </div>
+                {indexingMessage && (
+                  <p className="mt-3 text-sm text-emerald-800" role="status">
+                    {indexingMessage}
+                  </p>
+                )}
+                {indexingError && (
+                  <p className="mt-3 text-sm text-rose-700" role="alert">
+                    {indexingError}
+                  </p>
+                )}
               </div>
             </>
           ) : null}

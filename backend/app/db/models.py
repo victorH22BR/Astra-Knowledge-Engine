@@ -12,6 +12,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
     UniqueConstraint,
     text,
 )
@@ -43,6 +44,47 @@ class IngestionStatus(StrEnum):
     SUCCEEDED = "succeeded"
     UNCHANGED = "unchanged"
     FAILED = "failed"
+
+
+class DocumentIndexStatus(StrEnum):
+    PENDING = "pending"
+    PROCESSING = "processing"
+    INDEXED = "indexed"
+    FAILED = "failed"
+    OUTDATED = "outdated"
+
+
+class IndexingRunStatus(StrEnum):
+    PENDING = "pending"
+    PROCESSING = "processing"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    INTERRUPTED = "interrupted"
+
+
+class IndexingRunKind(StrEnum):
+    DOCUMENT = "document"
+    BATCH = "batch"
+    RETRY = "retry"
+    RECONCILE = "reconcile"
+
+
+class IndexingItemStatus(StrEnum):
+    PENDING = "pending"
+    PROCESSING = "processing"
+    INDEXED = "indexed"
+    FAILED = "failed"
+    OUTDATED = "outdated"
+    SKIPPED = "skipped"
+    INTERRUPTED = "interrupted"
+
+
+class CollectionLifecycle(StrEnum):
+    ACTIVE = "active"
+    RETAINED = "retained"
+    BUILDING = "building"
+    FAILED = "failed"
+    RETIRED = "retired"
 
 
 def utc_now() -> datetime:
@@ -219,3 +261,177 @@ class IngestionRun(Base):
 
     source: Mapped[Source | None] = relationship(back_populates="runs")
     document: Mapped[Document | None] = relationship(back_populates="runs")
+
+
+class EmbeddingConfiguration(Base):
+    __tablename__ = "embedding_configurations"
+    __table_args__ = (
+        CheckConstraint(
+            "lifecycle_state IN ('active', 'retained', 'building', 'failed', 'retired')",
+            name="ck_embedding_configurations_lifecycle",
+        ),
+        CheckConstraint("vector_dimension IS NULL OR vector_dimension > 0"),
+        Index("ix_embedding_configurations_lifecycle", "lifecycle_state"),
+    )
+
+    configuration_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    collection_name: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    configuration_json: Mapped[str] = mapped_column(Text, nullable=False)
+    model_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    model_digest: Mapped[str] = mapped_column(String(128), nullable=False)
+    vector_dimension: Mapped[int | None] = mapped_column(Integer)
+    prefix_strategy: Mapped[str] = mapped_column(String(64), nullable=False)
+    lifecycle_state: Mapped[str] = mapped_column(String(16), nullable=False)
+    last_error_code: Mapped[str | None] = mapped_column(String(40))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+
+    runs: Mapped[list[IndexingRun]] = relationship(back_populates="configuration")
+
+
+class IndexingControl(Base):
+    __tablename__ = "indexing_control"
+
+    id: Mapped[str] = mapped_column(String(16), primary_key=True, default="active")
+    active_configuration_id: Mapped[str | None] = mapped_column(
+        ForeignKey("embedding_configurations.configuration_id", ondelete="RESTRICT")
+    )
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+
+
+class IndexingRun(Base):
+    __tablename__ = "indexing_runs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'succeeded', 'failed', 'interrupted')",
+            name="ck_indexing_runs_status",
+        ),
+        CheckConstraint("kind IN ('document', 'batch', 'retry', 'reconcile')"),
+        Index("ix_indexing_runs_status_created", "status", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    configuration_id: Mapped[str | None] = mapped_column(
+        ForeignKey("embedding_configurations.configuration_id", ondelete="SET NULL")
+    )
+    selected_documents: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    generated_chunks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reused_chunks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    skipped_chunks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    indexed_chunks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed_chunks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reset_attempts_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    error_code: Mapped[str | None] = mapped_column(String(40))
+    error_message: Mapped[str | None] = mapped_column(String(300))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+    configuration: Mapped[EmbeddingConfiguration | None] = relationship(back_populates="runs")
+    items: Mapped[list[IndexingRunItem]] = relationship(
+        back_populates="run", cascade="all, delete-orphan"
+    )
+
+
+class IndexingRunItem(Base):
+    __tablename__ = "indexing_run_items"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'indexed', 'failed', 'outdated', "
+            "'skipped', 'interrupted')",
+            name="ck_indexing_run_items_status",
+        ),
+        Index("ix_indexing_run_items_run_id", "run_id"),
+        Index(
+            "uq_indexing_run_items_active_document_configuration",
+            "document_id_snapshot",
+            "configuration_key",
+            unique=True,
+            sqlite_where=text("status IN ('pending', 'processing')"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("indexing_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[str | None] = mapped_column(ForeignKey("documents.id", ondelete="SET NULL"))
+    document_id_snapshot: Mapped[str] = mapped_column(String(36), nullable=False)
+    configuration_id: Mapped[str | None] = mapped_column(
+        ForeignKey("embedding_configurations.configuration_id", ondelete="SET NULL")
+    )
+    configuration_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    document_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    error_code: Mapped[str | None] = mapped_column(String(40))
+    error_message: Mapped[str | None] = mapped_column(String(300))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+    run: Mapped[IndexingRun] = relationship(back_populates="items")
+
+
+class DocumentIndexState(Base):
+    __tablename__ = "document_index_states"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'indexed', 'failed', 'outdated')",
+            name="ck_document_index_states_status",
+        ),
+        CheckConstraint("attempt_count >= 0", name="ck_document_index_states_attempt_count"),
+        UniqueConstraint("document_id", "configuration_id", name="uq_document_index_configuration"),
+        Index("ix_document_index_states_configuration_status", "configuration_id", "status"),
+    )
+
+    document_id: Mapped[str] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True
+    )
+    configuration_id: Mapped[str] = mapped_column(
+        ForeignKey("embedding_configurations.configuration_id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    model_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    model_digest: Mapped[str] = mapped_column(String(128), nullable=False)
+    vector_dimension: Mapped[int] = mapped_column(Integer, nullable=False)
+    document_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_run_id: Mapped[str | None] = mapped_column(
+        ForeignKey("indexing_runs.id", ondelete="SET NULL")
+    )
+    last_indexed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    error_code: Mapped[str | None] = mapped_column(String(40))
+    error_message: Mapped[str | None] = mapped_column(String(300))
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+
+
+class VectorCleanupOutbox(Base):
+    __tablename__ = "vector_cleanup_outbox"
+    __table_args__ = (
+        CheckConstraint("attempt_count >= 0", name="ck_vector_cleanup_attempt_count"),
+        Index(
+            "uq_vector_cleanup_outbox_pending_document",
+            "document_id_snapshot",
+            unique=True,
+            sqlite_where=text("processed_at IS NULL"),
+        ),
+        Index("ix_vector_cleanup_outbox_due", "processed_at", "next_attempt_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    document_id_snapshot: Mapped[str] = mapped_column(String(36), nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error_code: Mapped[str | None] = mapped_column(String(40))
+    last_error_message: Mapped[str | None] = mapped_column(String(300))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utc_now)
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+    last_attempt_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    processed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
