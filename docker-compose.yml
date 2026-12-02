@@ -1,0 +1,77 @@
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${QDRANT_PORT:-6333}:6333"
+    volumes:
+      - type: bind
+        source: ${QDRANT_STORAGE:?Set QDRANT_STORAGE in the env file}
+        target: /qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/6333'"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        ASTRA_UID: ${ASTRA_UID:-1000}
+        ASTRA_GID: ${ASTRA_GID:-1000}
+    restart: unless-stopped
+    user: "${ASTRA_UID:-1000}:${ASTRA_GID:-1000}"
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    extra_hosts:
+      - "host.docker.internal:172.21.0.1"
+    environment:
+      ASTRA_AI_HOME: /app/data
+      KNOWLEDGE_DIR: /app/data/knowledge
+      DOCUMENTS_DIR: /app/data/documents
+      DATABASE_DIR: /app/data/database
+      LOG_DIR: /app/data/logs
+      CACHE_DIR: /app/data/cache
+      BACKUP_DIR: /app/data/backups
+      ASTRA_QDRANT_URL: http://qdrant:6333
+      ASTRA_OLLAMA_URL: ${ASTRA_OLLAMA_URL:-http://host.docker.internal:11434}
+      ASTRA_CORS_ALLOWED_ORIGINS: ${ASTRA_CORS_ALLOWED_ORIGINS:-http://localhost:5173}
+    volumes:
+      - type: bind
+        source: ${DATABASE_DIR:?Set DATABASE_DIR in the env file}
+        target: /app/data/database
+      - type: bind
+        source: ${KNOWLEDGE_DIR:?Set KNOWLEDGE_DIR in the env file}
+        target: /app/data/knowledge
+      - type: bind
+        source: ${DOCUMENTS_DIR:?Set DOCUMENTS_DIR in the env file}
+        target: /app/data/documents
+      - type: bind
+        source: ${LOG_DIR:?Set LOG_DIR in the env file}
+        target: /app/data/logs
+      - type: bind
+        source: ${CACHE_DIR:?Set CACHE_DIR in the env file}
+        target: /app/data/cache
+      - type: bind
+        source: ${BACKUP_DIR:?Set BACKUP_DIR in the env file}
+        target: /app/data/backups
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.21.0.0/16
+          gateway: 172.21.0.1

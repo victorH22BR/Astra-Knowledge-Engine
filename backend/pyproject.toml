@@ -1,0 +1,42 @@
+[project]
+name = "astra-knowledge-engine"
+dynamic = ["version"]
+description = "Local-first knowledge platform foundation"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi==0.115.12",
+    "httpx==0.28.1",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.8.1",
+    "sqlalchemy==2.0.40",
+    "uvicorn[standard]==0.34.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==8.3.5",
+    "pytest-asyncio==0.26.0",
+    "ruff==0.11.5",
+]
+
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.hatch.version]
+path = "app/__init__.py"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
