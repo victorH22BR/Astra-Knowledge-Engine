@@ -23,7 +23,6 @@ from app.services.embedding import create_embedding_configuration
 from app.services.migration_persistence import (
     ActiveMigrationExists,
     ActiveMigrationSourceMissing,
-    DocumentChangeEventGap,
     InvalidMigrationTargetIdentity,
     MigrationItemInput,
     MigrationLeaseLost,
@@ -845,7 +844,7 @@ def test_document_change_journal_sequences_and_keyset_pagination(engine):
     assert document_change_event_high_water(engine) == 4
 
 
-def test_journal_pagination_rejects_gaps_and_stops_at_high_water(engine):
+def test_journal_pagination_supports_sparse_sequences_and_stops_at_high_water(engine):
     first = _insert_change_event(engine, "document-1", "upsert")
     _insert_change_event(engine, "document-2", "upsert")
     third = _insert_change_event(engine, "document-3", "upsert")
@@ -865,11 +864,9 @@ def test_journal_pagination_rejects_gaps_and_stops_at_high_water(engine):
 
     with Session(engine) as session, session.begin():
         session.execute(text("DELETE FROM document_change_events WHERE sequence = 2"))
-    with pytest.raises(DocumentChangeEventGap) as error:
-        list_document_change_events(engine, after_sequence=1, through_sequence=3, limit=2)
-    assert error.value.code == "migration_event_gap"
-    assert error.value.expected_sequence == 2
-    assert error.value.found_sequence == 3
+    assert list_document_change_events(engine, after_sequence=1, through_sequence=3, limit=2) == [
+        third
+    ]
 
 
 def test_migration_lease_renewal_release_and_fencing(engine):
@@ -1099,7 +1096,7 @@ def test_vector_in_flight_transition_rechecks_expiry_after_writer_wait(engine, m
     assert get_vector_work_claim(engine, "in-flight-document").operation_state == "idle"
 
 
-def test_migration_progress_and_items_reject_stale_fencing_tokens(engine):
+def test_migration_progress_rejects_direct_cursor_changes_and_stale_fencing_tokens(engine):
     migration = _migration(engine)
     lease = acquire_embedding_migration_lease(
         engine,
@@ -1129,8 +1126,24 @@ def test_migration_progress_and_items_reject_stale_fencing_tokens(engine):
         expected_lease_owner="worker",
         expected_fencing_token=lease.fencing_token,
         state=EmbeddingMigrationState.PREPARING.value,
-        applied_sequence=7,
+        attempt_count=7,
     )
+    with pytest.raises(ValueError, match="Unsupported migration fields"):
+        persist_embedding_migration_progress(
+            engine,
+            migration.id,
+            expected_lease_owner="worker",
+            expected_fencing_token=lease.fencing_token,
+            applied_sequence=7,
+        )
+    with pytest.raises(ValueError, match="Unsupported migration fields"):
+        persist_embedding_migration_progress(
+            engine,
+            migration.id,
+            expected_lease_owner="worker",
+            expected_fencing_token=lease.fencing_token,
+            catch_up_high_water_sequence=7,
+        )
     update_embedding_migration_item(
         engine,
         item.id,
@@ -1151,7 +1164,7 @@ def test_migration_progress_and_items_reject_stale_fencing_tokens(engine):
             migration.id,
             expected_lease_owner="worker",
             expected_fencing_token=lease.fencing_token,
-            applied_sequence=8,
+            attempt_count=8,
         )
     with pytest.raises(MigrationLeaseLost):
         update_embedding_migration_item(
@@ -1161,7 +1174,9 @@ def test_migration_progress_and_items_reject_stale_fencing_tokens(engine):
             expected_fencing_token=lease.fencing_token,
             status="succeeded",
         )
-    assert get_embedding_migration(engine, migration.id).applied_sequence == 7
+    persisted = get_embedding_migration(engine, migration.id)
+    assert persisted.applied_sequence == 0
+    assert persisted.attempt_count == 7
 
 
 def test_migration_fencing_token_is_database_monotonic(engine):
@@ -1228,7 +1243,7 @@ def test_migration_fencing_token_is_database_monotonic(engine):
             migration.id,
             expected_lease_owner="same-worker",
             expected_fencing_token=first.fencing_token,
-            applied_sequence=1,
+            attempt_count=1,
         )
 
 

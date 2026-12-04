@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import math
+import struct
 import uuid
 from collections.abc import Sequence
 from typing import Any
@@ -19,9 +21,18 @@ logger = logging.getLogger("astra.indexing.qdrant")
 
 
 class QdrantIndexError(Exception):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        write_completed: bool = False,
+        outcome_uncertain: bool = False,
+    ) -> None:
         self.code = code
         self.message = message
+        self.write_completed = write_completed
+        self.outcome_uncertain = outcome_uncertain
         super().__init__(message)
 
 
@@ -44,6 +55,43 @@ def _checked_vector(vector: Any, dimension: int) -> list[float] | None:
             return None
         result.append(numeric)
     return result
+
+
+def _float32(value: float) -> float | None:
+    try:
+        return struct.unpack("!f", struct.pack("!f", value))[0]
+    except OverflowError:
+        return None
+
+
+def _vectors_match(
+    expected: Sequence[float],
+    actual: Any,
+    dimension: int,
+    distance: str,
+) -> bool:
+    checked_actual = _checked_vector(actual, dimension)
+    if checked_actual is None or len(expected) != dimension:
+        return False
+    expected_float32 = [_float32(value) for value in expected]
+    if any(value is None or not math.isfinite(value) for value in expected_float32):
+        return False
+    rounded_expected = [float(value) for value in expected_float32]
+    if distance == "cosine":
+        expected_norm = math.sqrt(sum(value * value for value in rounded_expected))
+        actual_norm = math.sqrt(sum(value * value for value in checked_actual))
+        if expected_norm == 0 or actual_norm == 0:
+            if expected_norm != actual_norm:
+                return False
+        else:
+            rounded_expected = [value / expected_norm for value in rounded_expected]
+            checked_actual = [value / actual_norm for value in checked_actual]
+    elif distance not in {"dot", "euclid"}:
+        return False
+    return all(
+        math.isclose(expected_value, actual_value, rel_tol=1e-6, abs_tol=1e-6)
+        for expected_value, actual_value in zip(rounded_expected, checked_actual, strict=True)
+    )
 
 
 class QdrantIndexService:
@@ -224,13 +272,24 @@ class QdrantIndexService:
         chunks: Sequence[ChunkSnapshot],
         vectors: Sequence[Sequence[float]],
         indexed_at: str,
+        *,
+        retry_upsert_once: bool = False,
     ) -> None:
         if len(chunks) != len(vectors):
             raise QdrantIndexError(
                 "vector_upsert_failed", "The vector batch does not match its chunk batch."
             )
         points = []
-        expected: dict[str, tuple[str, str, str]] = {}
+        try:
+            distance = json.loads(config.configuration_json)["distance"]
+        except (KeyError, TypeError, json.JSONDecodeError):
+            distance = None
+        if distance not in {"cosine", "dot", "euclid"}:
+            raise QdrantIndexError(
+                "qdrant_collection_incompatible",
+                "The embedding configuration has an unsupported vector distance.",
+            )
+        expected: dict[str, tuple[str, str, str, list[float]]] = {}
         for chunk, vector in zip(chunks, vectors, strict=True):
             checked = _checked_vector(list(vector), config.vector_dimension)
             if checked is None:
@@ -254,14 +313,26 @@ class QdrantIndexService:
             if header.source_id:
                 payload["source_id"] = header.source_id
             points.append(models.PointStruct(id=point_id, vector=checked, payload=payload))
-            expected[point_id] = (chunk.id, chunk.content_hash, chunk.text)
+            expected[point_id] = (chunk.id, chunk.content_hash, chunk.text, checked)
+        for attempt in range(2 if retry_upsert_once else 1):
+            try:
+                await asyncio.to_thread(
+                    self.client.upsert,
+                    collection_name=config.collection_name,
+                    points=points,
+                    wait=True,
+                )
+                break
+            except Exception:
+                if attempt + 1 == (2 if retry_upsert_once else 1):
+                    logger.warning(
+                        "Qdrant vector upsert failed",
+                        extra={"error_code": "vector_upsert_failed"},
+                    )
+                    raise QdrantIndexError(
+                        "vector_upsert_failed", "Qdrant could not persist the vector batch."
+                    ) from None
         try:
-            await asyncio.to_thread(
-                self.client.upsert,
-                collection_name=config.collection_name,
-                points=points,
-                wait=True,
-            )
             stored = await asyncio.to_thread(
                 self.client.retrieve,
                 collection_name=config.collection_name,
@@ -275,10 +346,12 @@ class QdrantIndexService:
                 extra={"error_code": "vector_upsert_failed"},
             )
             raise QdrantIndexError(
-                "vector_upsert_failed", "Qdrant could not persist the vector batch."
+                "vector_upsert_failed",
+                "Qdrant could not verify the persisted vector batch.",
+                write_completed=True,
             ) from None
         by_id = {str(point.id): point for point in stored}
-        for point_id, (chunk_id, content_hash, text) in expected.items():
+        for point_id, (chunk_id, content_hash, text, vector) in expected.items():
             point = by_id.get(point_id)
             payload = point.payload if point else None
             if (
@@ -291,11 +364,12 @@ class QdrantIndexService:
                 or payload.get("embedding_configuration_id") != config.configuration_id
                 or payload.get("embedding_model") != config.model_name
                 or payload.get("text") != text
-                or _checked_vector(point.vector, config.vector_dimension) is None
+                or not _vectors_match(vector, point.vector, config.vector_dimension, distance)
             ):
                 raise QdrantIndexError(
                     "vector_upsert_failed",
                     "Qdrant did not confirm every vector in the batch.",
+                    write_completed=True,
                 )
 
     async def delete_older_document_versions(
@@ -331,14 +405,28 @@ class QdrantIndexService:
                 extra={"error_code": "vector_cleanup_pending"},
             )
             raise QdrantIndexError(
-                "vector_cleanup_pending", "Stale vectors remain pending cleanup."
+                "vector_cleanup_pending",
+                "Stale vectors remain pending cleanup.",
+                write_completed=False,
+                outcome_uncertain=True,
             ) from None
 
     async def delete_document_points(self, collection_name: str, document_id: str) -> None:
         try:
             exists = await asyncio.to_thread(self.client.collection_exists, collection_name)
-            if not exists:
-                return
+        except Exception:
+            logger.warning(
+                "Qdrant collection lookup before document cleanup failed",
+                extra={"error_code": "qdrant_unavailable"},
+            )
+            raise QdrantIndexError(
+                "qdrant_unavailable",
+                "Qdrant is unavailable.",
+                outcome_uncertain=False,
+            ) from None
+        if not exists:
+            return
+        try:
             await asyncio.to_thread(
                 self.client.delete,
                 collection_name=collection_name,
@@ -359,7 +447,11 @@ class QdrantIndexService:
                 "Qdrant document vector cleanup failed",
                 extra={"error_code": "qdrant_unavailable"},
             )
-            raise QdrantIndexError("qdrant_unavailable", "Qdrant is unavailable.") from None
+            raise QdrantIndexError(
+                "qdrant_unavailable",
+                "Qdrant is unavailable.",
+                outcome_uncertain=True,
+            ) from None
 
     async def delete_points_by_ids(self, collection_name: str, point_ids: Sequence[str]) -> None:
         if not point_ids:

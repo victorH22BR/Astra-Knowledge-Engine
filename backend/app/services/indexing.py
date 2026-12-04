@@ -3,12 +3,18 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
 from app.core.config import Settings
 from app.db.database import Engine
-from app.db.models import CollectionLifecycle
+from app.db.models import (
+    CollectionLifecycle,
+    VectorWorkOperationKind,
+    VectorWorkOwnerKind,
+)
 from app.services.embedding import (
     DIMENSION_PROBE,
     EmbeddingConfiguration,
@@ -20,6 +26,7 @@ from app.services.embedding import (
 )
 from app.services.indexing_persistence import (
     ActiveConfigurationExists,
+    ChunkSnapshot,
     ConfigurationSnapshot,
     IndexingDocumentHeader,
     activate_initial_configuration,
@@ -54,6 +61,16 @@ from app.services.indexing_persistence import (
     set_configuration_lifecycle,
     start_index_item,
 )
+from app.services.migration_persistence import (
+    VectorWorkClaimLost,
+    VectorWorkClaimUncertain,
+    acquire_vector_work_claim,
+    complete_vector_work_claim,
+    mark_vector_work_in_flight,
+    mark_vector_work_uncertain,
+    release_vector_work_claim,
+    renew_vector_work_claim,
+)
 from app.services.qdrant_index import (
     QdrantIndexError,
     QdrantIndexService,
@@ -69,6 +86,98 @@ class IndexingServiceError(Exception):
         self.message = message
         self.status_code = status_code
         super().__init__(message)
+
+
+async def index_document_chunk_batch(
+    embedding: OllamaEmbeddingClient,
+    qdrant: QdrantIndexService,
+    config: EmbeddingConfiguration,
+    header: IndexingDocumentHeader,
+    chunks: Sequence[ChunkSnapshot],
+    *,
+    model_name: str | None = None,
+    verify_digest: Callable[[], Awaitable[None]] | None = None,
+    verify_before_embed: bool = False,
+    before_upsert: Callable[[], Awaitable[None]] | None = None,
+    after_upsert: Callable[[bool], Awaitable[None]] | None = None,
+    inference_semaphore: asyncio.Semaphore | None = None,
+    retry_upsert_once: bool = False,
+) -> tuple[int, int]:
+    reusable = await qdrant.reusable_vectors(config, [chunk.content_hash for chunk in chunks])
+    vectors: list[list[float] | None] = [reusable.get(chunk.content_hash) for chunk in chunks]
+    missing_indexes = [index for index, vector in enumerate(vectors) if vector is None]
+    if missing_indexes:
+        if verify_digest and verify_before_embed:
+            await verify_digest()
+        inputs = [chunks[index].text for index in missing_indexes]
+        if model_name is None:
+            if inference_semaphore:
+                async with inference_semaphore:
+                    generated = await embedding.embed(
+                        inputs,
+                        document_prefix=config.document_prefix,
+                        expected_dimension=config.vector_dimension,
+                    )
+            else:
+                generated = await embedding.embed(
+                    inputs,
+                    document_prefix=config.document_prefix,
+                    expected_dimension=config.vector_dimension,
+                )
+        else:
+            if inference_semaphore:
+                async with inference_semaphore:
+                    generated = await embedding.embed(
+                        inputs,
+                        document_prefix=config.document_prefix,
+                        expected_dimension=config.vector_dimension,
+                        model_name=model_name,
+                    )
+            else:
+                generated = await embedding.embed(
+                    inputs,
+                    document_prefix=config.document_prefix,
+                    expected_dimension=config.vector_dimension,
+                    model_name=model_name,
+                )
+        for index, vector in zip(missing_indexes, generated, strict=True):
+            vectors[index] = vector
+        if verify_digest:
+            await verify_digest()
+
+    materialized_vectors = [vector for vector in vectors if vector is not None]
+    if len(materialized_vectors) != len(chunks) or any(
+        len(vector) != config.vector_dimension
+        or any(
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or not math.isfinite(float(value))
+            for value in vector
+        )
+        for vector in materialized_vectors
+    ):
+        raise QdrantIndexError(
+            "dimension_mismatch", "The embedding vector has an invalid dimension or value."
+        )
+    if before_upsert:
+        await before_upsert()
+    try:
+        await qdrant.upsert_and_verify(
+            config,
+            header,
+            chunks,
+            materialized_vectors,
+            datetime.now(UTC).isoformat(),
+            retry_upsert_once=retry_upsert_once,
+        )
+    except QdrantIndexError as exc:
+        if after_upsert:
+            await after_upsert(exc.write_completed)
+        raise
+    else:
+        if after_upsert:
+            await after_upsert(True)
+    return len(missing_indexes), len(chunks) - len(missing_indexes)
 
 
 def _as_embedding_configuration(
@@ -112,6 +221,10 @@ class IndexingManager:
         self._cleanup_task: asyncio.Task[None] | None = None
         self._shutdown_event = asyncio.Event()
         self._status_cache: tuple[float, dict[str, object]] | None = None
+
+    @property
+    def inference_semaphore(self) -> asyncio.Semaphore:
+        return self._semaphore
 
     async def recover_interrupted(self) -> int:
         return await asyncio.to_thread(recover_interrupted_indexing, self.engine)
@@ -377,6 +490,28 @@ class IndexingManager:
         offset = 0
         processed = 0
         state_hash = hashlib.sha256()
+
+        async def verify_active_digest() -> None:
+            model_now = await self.embedding.get_model_digest(force_refresh=True)
+            if (
+                model_now.model_name.lower() == config.model_name
+                and model_now.digest == config.model_digest
+            ):
+                return
+            replacement = await self._discover_configuration(model_now)
+            await asyncio.to_thread(
+                record_configuration_change,
+                self.engine,
+                replacement,
+                run_id,
+            )
+            raise IndexingServiceError(
+                "embedding_configuration_changed",
+                "The installed embedding model changed during indexing. "
+                "No more points were written.",
+                409,
+            )
+
         while offset < header.chunk_count:
             chunks = await asyncio.to_thread(
                 load_chunk_page,
@@ -391,49 +526,20 @@ class IndexingManager:
                 _update_chunk_fingerprint(
                     state_hash, chunk.id, chunk.chunk_index, chunk.content_hash
                 )
-            reusable = await self.qdrant.reusable_vectors(
-                config, [chunk.content_hash for chunk in chunks]
+            generated_count, reused_count = await index_document_chunk_batch(
+                self.embedding,
+                self.qdrant,
+                config,
+                header,
+                chunks,
+                verify_digest=verify_active_digest,
             )
-            vectors: list[list[float] | None] = [
-                reusable.get(chunk.content_hash) for chunk in chunks
-            ]
-            missing_indexes = [index for index, vector in enumerate(vectors) if vector is None]
-            if missing_indexes:
-                generated = await self.embedding.embed(
-                    [chunks[index].text for index in missing_indexes],
-                    document_prefix=config.document_prefix,
-                    expected_dimension=config.vector_dimension,
-                )
-                for index, vector in zip(missing_indexes, generated, strict=True):
-                    vectors[index] = vector
-            materialized_vectors = [vector for vector in vectors if vector is not None]
-            if missing_indexes:
-                model_now = await self.embedding.get_model_digest(force_refresh=True)
-                if (
-                    model_now.model_name.lower() != config.model_name
-                    or model_now.digest != config.model_digest
-                ):
-                    replacement = await self._discover_configuration(model_now)
-                    await asyncio.to_thread(
-                        record_configuration_change,
-                        self.engine,
-                        replacement,
-                        run_id,
-                    )
-                    raise IndexingServiceError(
-                        "embedding_configuration_changed",
-                        "The installed embedding model changed during indexing. "
-                        "No more points were written.",
-                        409,
-                    )
-            now = datetime.now(UTC).isoformat()
-            await self.qdrant.upsert_and_verify(config, header, chunks, materialized_vectors, now)
             await asyncio.to_thread(
                 record_chunk_progress,
                 self.engine,
                 run_id,
-                generated=len(missing_indexes),
-                reused=len(chunks) - len(missing_indexes),
+                generated=generated_count,
+                reused=reused_count,
                 indexed=len(chunks),
             )
             processed += len(chunks)
@@ -512,15 +618,131 @@ class IndexingManager:
             for config in configs
             if config.lifecycle_state != CollectionLifecycle.RETIRED.value
         ]
+        claim_lease_seconds = max(30, math.ceil(self.settings.qdrant_timeout_seconds * 2 + 30))
         for work in work_items:
             try:
+                claim = await asyncio.to_thread(
+                    acquire_vector_work_claim,
+                    self.engine,
+                    work.document_id,
+                    VectorWorkOwnerKind.OUTBOX,
+                    work.id,
+                    lease_seconds=claim_lease_seconds,
+                )
+            except VectorWorkClaimUncertain:
+                await asyncio.to_thread(
+                    fail_cleanup,
+                    self.engine,
+                    work.id,
+                    "vector_work_claim_uncertain",
+                    "Vector cleanup is blocked by an uncertain document operation.",
+                )
+                continue
+            if claim is None:
+                await asyncio.to_thread(
+                    fail_cleanup,
+                    self.engine,
+                    work.id,
+                    "vector_work_claim_busy",
+                    "Vector cleanup is deferred while another document operation is active.",
+                )
+                continue
+            try:
+                await asyncio.to_thread(
+                    mark_vector_work_in_flight,
+                    self.engine,
+                    work.document_id,
+                    VectorWorkOwnerKind.OUTBOX,
+                    work.id,
+                    claim.fencing_token,
+                    VectorWorkOperationKind.DELETE,
+                )
+            except Exception:
+                await asyncio.to_thread(
+                    release_vector_work_claim,
+                    self.engine,
+                    work.document_id,
+                    VectorWorkOwnerKind.OUTBOX,
+                    work.id,
+                    claim.fencing_token,
+                )
+                raise
+
+            try:
                 for config in collections:
+                    await asyncio.to_thread(
+                        renew_vector_work_claim,
+                        self.engine,
+                        work.document_id,
+                        VectorWorkOwnerKind.OUTBOX,
+                        work.id,
+                        claim.fencing_token,
+                        lease_seconds=claim_lease_seconds,
+                    )
                     await self.qdrant.delete_document_points(
                         config.collection_name, work.document_id
                     )
-                await asyncio.to_thread(complete_cleanup, self.engine, work.id)
             except QdrantIndexError as exc:
+                if exc.outcome_uncertain:
+                    try:
+                        await asyncio.to_thread(
+                            mark_vector_work_uncertain,
+                            self.engine,
+                            work.document_id,
+                            VectorWorkOwnerKind.OUTBOX,
+                            work.id,
+                            claim.fencing_token,
+                        )
+                    except VectorWorkClaimLost:
+                        logger.warning(
+                            "Vector cleanup claim was lost after an uncertain Qdrant response",
+                            extra={"error_code": "vector_work_claim_lost"},
+                        )
+                else:
+                    await asyncio.to_thread(
+                        complete_vector_work_claim,
+                        self.engine,
+                        work.document_id,
+                        VectorWorkOwnerKind.OUTBOX,
+                        work.id,
+                        claim.fencing_token,
+                    )
+                    await asyncio.to_thread(
+                        release_vector_work_claim,
+                        self.engine,
+                        work.document_id,
+                        VectorWorkOwnerKind.OUTBOX,
+                        work.id,
+                        claim.fencing_token,
+                    )
                 await asyncio.to_thread(fail_cleanup, self.engine, work.id, exc.code, exc.message)
+                continue
+
+            try:
+                await asyncio.to_thread(
+                    complete_vector_work_claim,
+                    self.engine,
+                    work.document_id,
+                    VectorWorkOwnerKind.OUTBOX,
+                    work.id,
+                    claim.fencing_token,
+                )
+                await asyncio.to_thread(
+                    complete_cleanup,
+                    self.engine,
+                    work.id,
+                    expected_owner_id=work.id,
+                    expected_fencing_token=claim.fencing_token,
+                )
+            finally:
+                await asyncio.to_thread(
+                    release_vector_work_claim,
+                    self.engine,
+                    work.document_id,
+                    VectorWorkOwnerKind.OUTBOX,
+                    work.id,
+                    claim.fencing_token,
+                )
 
     async def status(self) -> dict[str, object]:
         now = asyncio.get_running_loop().time()

@@ -15,6 +15,7 @@ from app.core.logging import configure_logging
 from app.db.database import create_database_engine, initialize_database
 from app.services.indexing import IndexingManager
 from app.services.ingestion import IngestionManager
+from app.services.migration_snapshot import MigrationSnapshotWorker
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -35,6 +36,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await ingestion_manager.recover_interrupted()
         indexing_manager = IndexingManager(engine, app_settings)
         app.state.indexing_manager = indexing_manager
+        app.state.migration_snapshot_worker = MigrationSnapshotWorker(
+            engine,
+            app_settings,
+            embedding_client=indexing_manager.embedding,
+            qdrant_service=indexing_manager.qdrant,
+            inference_semaphore=indexing_manager.inference_semaphore,
+        )
         await indexing_manager.recover_interrupted()
         await indexing_manager.start_cleanup_worker()
         logging.getLogger(__name__).info("Application startup complete")

@@ -12,6 +12,7 @@ from app.db.database import Engine
 from app.db.models import (
     Chunk,
     Document,
+    DocumentChangeEventKind,
     DocumentStatus,
     IngestionRun,
     IngestionStatus,
@@ -31,6 +32,7 @@ from app.schemas.knowledge import (
     SourceUpdate,
 )
 from app.services.indexing_persistence import schedule_vector_cleanup
+from app.services.migration_persistence import record_document_change_event
 from app.services.url_security import URLSecurityError, normalize_url, validate_url_syntax
 
 
@@ -184,13 +186,30 @@ def delete_source(engine: Engine, source_id: str, *, delete_documents: bool) -> 
                 "The source has an ingestion in progress.",
                 {"existing_run_id": active_run.id},
             )
+        documents = session.scalars(
+            select(Document).where(Document.source_id == source_id).order_by(Document.id)
+        ).all()
         if delete_documents:
-            document_ids = session.scalars(
-                select(Document.id).where(Document.source_id == source_id)
-            ).all()
-            for document_id in document_ids:
-                schedule_vector_cleanup(session, document_id)
+            for document in documents:
+                schedule_vector_cleanup(session, document.id)
+                record_document_change_event(
+                    session,
+                    document.id,
+                    DocumentChangeEventKind.DELETE,
+                    document_version=document.version,
+                    content_hash=document.content_hash,
+                )
             session.execute(delete(Document).where(Document.source_id == source_id))
+        else:
+            for document in documents:
+                document.source_id = None
+                record_document_change_event(
+                    session,
+                    document.id,
+                    DocumentChangeEventKind.METADATA_REFRESH,
+                    document_version=document.version,
+                    content_hash=document.content_hash,
+                )
         session.delete(source)
 
 
@@ -345,4 +364,11 @@ def delete_document(engine: Engine, document_id: str) -> None:
         if document is None:
             raise APIError(404, "not_found", "Document not found.")
         schedule_vector_cleanup(session, document.id)
+        record_document_change_event(
+            session,
+            document.id,
+            DocumentChangeEventKind.DELETE,
+            document_version=document.version,
+            content_hash=document.content_hash,
+        )
         session.delete(document)

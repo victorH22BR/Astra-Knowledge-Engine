@@ -13,6 +13,7 @@ from app.db.database import create_database_engine, initialize_database
 from app.db.models import (
     Chunk,
     Document,
+    DocumentChangeEvent,
     EmbeddingConfiguration,
     IndexingControl,
     IndexingRun,
@@ -20,10 +21,7 @@ from app.db.models import (
     VectorCleanupOutbox,
 )
 from app.services.migration_persistence import (
-    MigrationItemInput,
-    acquire_embedding_migration_lease,
     create_embedding_migration,
-    create_embedding_migration_items,
 )
 
 
@@ -58,7 +56,7 @@ def test_fresh_database_migrates_idempotently_and_enables_sqlite_pragmas(tmp_pat
             assert connection.execute(text("PRAGMA journal_mode")).scalar_one() == "wal"
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0004_phase2b_persistence_guards"
+                == "0005_phase2b_catch_up"
             )
     finally:
         engine.dispose()
@@ -82,7 +80,7 @@ def test_phase_zero_database_upgrades_without_losing_schema_version_data(tmp_pat
             )
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0004_phase2b_persistence_guards"
+                == "0005_phase2b_catch_up"
             )
     finally:
         engine.dispose()
@@ -150,7 +148,7 @@ def test_phase_one_database_upgrades_without_losing_documents_and_chunks(tmp_pat
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0004_phase2b_persistence_guards"
+                == "0005_phase2b_catch_up"
             )
     finally:
         engine.dispose()
@@ -224,7 +222,7 @@ def test_phase_two_database_upgrades_without_losing_indexing_data(tmp_path):
         with engine.connect() as connection:
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0004_phase2b_persistence_guards"
+                == "0005_phase2b_catch_up"
             )
             assert (
                 connection.execute(text("SELECT COUNT(*) FROM embedding_migrations")).scalar_one()
@@ -268,33 +266,37 @@ def test_phase_2b_guards_upgrade_preserves_migration_items_and_reconciles_counts
                 )
             )
 
-        migration = create_embedding_migration(engine, "target")
-        lease = acquire_embedding_migration_lease(
-            engine, migration.id, "upgrade-worker", lease_seconds=60
-        )
-        assert lease is not None
-        item = create_embedding_migration_items(
-            engine,
-            migration.id,
-            [
-                MigrationItemInput(
-                    document_id_snapshot="upgrade-document",
-                    phase="snapshot",
-                    document_version=1,
-                    content_hash="d" * 64,
-                    snapshot_generation=0,
-                )
-            ],
-            expected_lease_owner="upgrade-worker",
-            expected_fencing_token=lease.fencing_token,
-        )[0]
+        migration_id = "upgrade-migration"
+        item_id = "upgrade-item"
+        now = datetime.now(UTC).isoformat()
         with engine.begin() as connection:
             connection.execute(
                 text(
-                    "UPDATE embedding_migrations SET snapshot_items_total=19, "
-                    "snapshot_items_done=18 WHERE id=:migration_id"
+                    "INSERT INTO embedding_migrations "
+                    "(id, source_configuration_id, requested_target_model_name, state, "
+                    "snapshot_generation, snapshot_high_water_sequence, snapshot_complete, "
+                    "snapshot_items_total, snapshot_items_done, applied_sequence, "
+                    "fencing_token, attempt_count, reset_attempts_count, "
+                    "reset_attempts_requested, created_at, updated_at) "
+                    "VALUES (:id, 'upgrade-source', 'target', 'queued', 0, NULL, 0, "
+                    "19, 18, 0, 0, 0, 0, 0, :now, :now)"
                 ),
-                {"migration_id": migration.id},
+                {"id": migration_id, "now": now},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO embedding_migration_items "
+                    "(id, migration_id, document_id_snapshot, document_version, content_hash, "
+                    "snapshot_generation, phase, status, attempt_count, created_at, updated_at) "
+                    "VALUES (:id, :migration_id, 'upgrade-document', 1, :content_hash, 0, "
+                    "'snapshot', 'pending', 0, :now, :now)"
+                ),
+                {
+                    "id": item_id,
+                    "migration_id": migration_id,
+                    "content_hash": "d" * 64,
+                    "now": now,
+                },
             )
 
         initialize_database(engine)
@@ -304,14 +306,14 @@ def test_phase_2b_guards_upgrade_preserves_migration_items_and_reconciles_counts
                     "SELECT snapshot_items_total, snapshot_items_done "
                     "FROM embedding_migrations WHERE id=:migration_id"
                 ),
-                {"migration_id": migration.id},
+                {"migration_id": migration_id},
             ).one() == (1, 0)
             assert (
                 connection.execute(
                     text("SELECT id FROM embedding_migration_items WHERE id=:item_id"),
-                    {"item_id": item.id},
+                    {"item_id": item_id},
                 ).scalar_one()
-                == item.id
+                == item_id
             )
             migration_foreign_key = next(
                 row
@@ -323,14 +325,107 @@ def test_phase_2b_guards_upgrade_preserves_migration_items_and_reconciles_counts
             assert migration_foreign_key["on_delete"] == "RESTRICT"
             assert (
                 connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0004_phase2b_persistence_guards"
+                == "0005_phase2b_catch_up"
             )
         with pytest.raises(IntegrityError):
             with engine.begin() as connection:
                 connection.execute(
                     text("DELETE FROM embedding_migrations WHERE id=:migration_id"),
-                    {"migration_id": migration.id},
+                    {"migration_id": migration_id},
                 )
+    finally:
+        engine.dispose()
+
+
+def test_phase_2b_catch_up_upgrade_preserves_journal_and_protects_unapplied_events(tmp_path):
+    database_path = tmp_path / "phase2b-catch-up.db"
+    engine = create_database_engine(f"sqlite:///{database_path}")
+    config = Config()
+    config.set_main_option(
+        "script_location", str(Path(__file__).resolve().parents[1] / "migrations")
+    )
+    try:
+        config.attributes["connection"] = engine.connect()
+        try:
+            command.upgrade(config, "0004_phase2b_persistence_guards")
+        finally:
+            config.attributes["connection"].close()
+
+        with Session(engine) as session, session.begin():
+            session.add(
+                DocumentChangeEvent(
+                    document_id_snapshot="preserved-event",
+                    event_kind="upsert",
+                    document_version=1,
+                    content_hash="e" * 64,
+                )
+            )
+
+        initialize_database(engine)
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT document_id_snapshot FROM document_change_events")
+                ).scalar_one()
+                == "preserved-event"
+            )
+            assert "catch_up_high_water_sequence" in {
+                column["name"] for column in inspect(engine).get_columns("embedding_migrations")
+            }
+
+        with Session(engine) as session, session.begin():
+            source_config = EmbeddingConfiguration(
+                configuration_id="catch-up-source",
+                collection_name="catch-up-source-collection",
+                configuration_json='{"source":"catch-up"}',
+                model_name="source",
+                model_digest="source-digest",
+                vector_dimension=3,
+                prefix_strategy="test_v1",
+                lifecycle_state="active",
+            )
+            session.add(source_config)
+            session.flush()
+            session.add(
+                IndexingControl(
+                    id="active",
+                    active_configuration_id=source_config.configuration_id,
+                )
+            )
+        migration = create_embedding_migration(engine, "target")
+        with pytest.raises(IntegrityError):
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "DELETE FROM document_change_events "
+                        "WHERE document_id_snapshot='preserved-event'"
+                    )
+                )
+
+        config.attributes["connection"] = engine.connect()
+        try:
+            command.downgrade(config, "0004_phase2b_persistence_guards")
+        finally:
+            config.attributes["connection"].close()
+        with engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT COUNT(*) FROM document_change_events")).scalar_one()
+                == 1
+            )
+            assert "catch_up_high_water_sequence" not in {
+                column["name"] for column in inspect(engine).get_columns("embedding_migrations")
+            }
+            assert (
+                connection.execute(
+                    text(
+                        "SELECT COUNT(*) FROM sqlite_master "
+                        "WHERE type='trigger' "
+                        "AND name='trg_document_change_events_preserve_unapplied'"
+                    )
+                ).scalar_one()
+                == 0
+            )
+        assert migration.state == "queued"
     finally:
         engine.dispose()
 

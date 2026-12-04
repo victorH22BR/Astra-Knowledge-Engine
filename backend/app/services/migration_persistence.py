@@ -11,7 +11,12 @@ from sqlalchemy.orm import Session
 
 from app.db.database import Engine
 from app.db.models import (
+    Document,
     DocumentChangeEvent,
+    DocumentChangeEventKind,
+    DocumentIndexState,
+    DocumentIndexStatus,
+    DocumentStatus,
     DocumentVectorWorkClaim,
     EmbeddingConfiguration,
     EmbeddingMigration,
@@ -25,7 +30,12 @@ from app.db.models import (
     new_id,
     utc_now,
 )
-from app.services.embedding import create_embedding_configuration
+from app.services.embedding import (
+    EmbeddingConfiguration as EmbeddingConfigurationData,
+)
+from app.services.embedding import (
+    create_embedding_configuration,
+)
 
 ACTIVE_MIGRATION_STATES = (
     EmbeddingMigrationState.QUEUED.value,
@@ -62,6 +72,10 @@ class MigrationLeaseLost(Exception):
     pass
 
 
+class MigrationSnapshotNotComplete(Exception):
+    pass
+
+
 class InvalidMigrationTargetIdentity(ValueError):
     pass
 
@@ -74,19 +88,8 @@ class VectorWorkClaimUncertain(Exception):
     pass
 
 
-class DocumentChangeEventGap(Exception):
-    code = "migration_event_gap"
-
-    def __init__(
-        self,
-        expected_sequence: int,
-        through_sequence: int,
-        found_sequence: int | None,
-    ) -> None:
-        self.expected_sequence = expected_sequence
-        self.through_sequence = through_sequence
-        self.found_sequence = found_sequence
-        super().__init__(f"Missing document change event sequence {expected_sequence}")
+class VectorWorkDocumentChanged(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,7 @@ class EmbeddingMigrationSnapshot:
     snapshot_items_total: int
     snapshot_items_done: int
     applied_sequence: int
+    catch_up_high_water_sequence: int | None
     verification_sequence: int | None
     lease_owner: str | None
     lease_expires_at: datetime | None
@@ -191,6 +195,7 @@ def _migration_snapshot(row: EmbeddingMigration) -> EmbeddingMigrationSnapshot:
         snapshot_items_total=row.snapshot_items_total,
         snapshot_items_done=row.snapshot_items_done,
         applied_sequence=row.applied_sequence,
+        catch_up_high_water_sequence=row.catch_up_high_water_sequence,
         verification_sequence=row.verification_sequence,
         lease_owner=row.lease_owner,
         lease_expires_at=row.lease_expires_at,
@@ -242,6 +247,26 @@ def _event_snapshot(row: DocumentChangeEvent) -> DocumentChangeEventSnapshot:
         content_hash=row.content_hash,
         created_at=row.created_at,
     )
+
+
+def record_document_change_event(
+    session: Session,
+    document_id_snapshot: str,
+    event_kind: str | DocumentChangeEventKind,
+    *,
+    document_version: int | None = None,
+    content_hash: str | None = None,
+) -> None:
+    kind = event_kind.value if isinstance(event_kind, DocumentChangeEventKind) else event_kind
+    session.add(
+        DocumentChangeEvent(
+            document_id_snapshot=document_id_snapshot,
+            event_kind=kind,
+            document_version=document_version,
+            content_hash=content_hash,
+        )
+    )
+    session.flush()
 
 
 def _claim_snapshot(row: Any) -> VectorWorkClaimSnapshot:
@@ -308,6 +333,7 @@ def create_embedding_migration(
                 snapshot_items_total=0,
                 snapshot_items_done=0,
                 applied_sequence=0,
+                catch_up_high_water_sequence=None,
                 verification_sequence=None,
                 lease_owner=None,
                 lease_expires_at=None,
@@ -635,7 +661,6 @@ def persist_embedding_migration_progress(
         "snapshot_generation",
         "snapshot_high_water_sequence",
         "snapshot_complete",
-        "applied_sequence",
         "verification_sequence",
         "attempt_count",
         "reset_attempts_count",
@@ -660,7 +685,6 @@ def persist_embedding_migration_progress(
         and not isinstance(changes["last_error_message"], str)
     ):
         raise ValueError("Migration error message must be a string or None")
-
     with Session(engine) as session, session.begin():
         _begin_session_immediate(session)
         current_time = utc_now()
@@ -740,6 +764,644 @@ def create_embedding_migration_items(
         session.add_all(rows)
         session.flush()
         return [_item_snapshot(row) for row in rows]
+
+
+def begin_embedding_migration_catch_up(
+    engine: Engine,
+    migration_id: str,
+    *,
+    expected_lease_owner: str,
+    expected_fencing_token: int,
+) -> EmbeddingMigrationSnapshot:
+    with Session(engine) as session, session.begin():
+        _begin_session_immediate(session)
+        current_time = utc_now()
+        migration = session.get(EmbeddingMigration, migration_id)
+        if migration is None:
+            raise MigrationNotFound(migration_id)
+        if (
+            migration.lease_owner != expected_lease_owner
+            or migration.fencing_token != expected_fencing_token
+            or migration.lease_expires_at is None
+            or migration.lease_expires_at <= current_time
+        ):
+            raise MigrationLeaseLost(migration_id)
+        if migration.state == EmbeddingMigrationState.CATCHING_UP.value:
+            return _migration_snapshot(migration)
+        if (
+            migration.state != EmbeddingMigrationState.SNAPSHOT_INDEXING.value
+            or not migration.snapshot_complete
+            or migration.snapshot_high_water_sequence is None
+        ):
+            raise MigrationSnapshotNotComplete(migration_id)
+        incomplete = session.scalar(
+            select(func.count())
+            .select_from(EmbeddingMigrationItem)
+            .where(
+                EmbeddingMigrationItem.migration_id == migration_id,
+                EmbeddingMigrationItem.phase == "snapshot",
+                EmbeddingMigrationItem.snapshot_generation == migration.snapshot_generation,
+                EmbeddingMigrationItem.status.not_in(
+                    [
+                        EmbeddingMigrationItemStatus.SUCCEEDED.value,
+                        EmbeddingMigrationItemStatus.SUPERSEDED.value,
+                    ]
+                ),
+            )
+        )
+        if incomplete:
+            raise MigrationSnapshotNotComplete(migration_id)
+        migration.state = EmbeddingMigrationState.CATCHING_UP.value
+        migration.applied_sequence = max(
+            migration.applied_sequence,
+            migration.snapshot_high_water_sequence,
+        )
+        migration.catch_up_high_water_sequence = migration.applied_sequence
+        migration.updated_at = current_time
+        session.flush()
+        return _migration_snapshot(migration)
+
+
+def capture_embedding_migration_catch_up_high_water(
+    engine: Engine,
+    migration_id: str,
+    *,
+    expected_lease_owner: str,
+    expected_fencing_token: int,
+) -> EmbeddingMigrationSnapshot:
+    with Session(engine) as session, session.begin():
+        _begin_session_immediate(session)
+        current_time = utc_now()
+        migration = session.get(EmbeddingMigration, migration_id)
+        if migration is None:
+            raise MigrationNotFound(migration_id)
+        if (
+            migration.lease_owner != expected_lease_owner
+            or migration.fencing_token != expected_fencing_token
+            or migration.lease_expires_at is None
+            or migration.lease_expires_at <= current_time
+            or migration.state != EmbeddingMigrationState.CATCHING_UP.value
+        ):
+            raise MigrationLeaseLost(migration_id)
+        journal_high_water = session.scalar(
+            select(func.coalesce(func.max(DocumentChangeEvent.sequence), 0))
+        )
+        through_sequence = max(
+            migration.applied_sequence,
+            int(journal_high_water or 0),
+        )
+        migration.catch_up_high_water_sequence = through_sequence
+        migration.updated_at = current_time
+        session.flush()
+        return _migration_snapshot(migration)
+
+
+def create_catch_up_event_items(
+    engine: Engine,
+    migration_id: str,
+    events: list[DocumentChangeEventSnapshot],
+    *,
+    expected_lease_owner: str,
+    expected_fencing_token: int,
+) -> list[EmbeddingMigrationItemSnapshot]:
+    if not events:
+        return []
+    with Session(engine) as session, session.begin():
+        _begin_session_immediate(session)
+        current_time = utc_now()
+        migration = session.get(EmbeddingMigration, migration_id)
+        if migration is None:
+            raise MigrationNotFound(migration_id)
+        if (
+            migration.lease_owner != expected_lease_owner
+            or migration.fencing_token != expected_fencing_token
+            or migration.lease_expires_at is None
+            or migration.lease_expires_at <= current_time
+            or migration.state != EmbeddingMigrationState.CATCHING_UP.value
+            or migration.catch_up_high_water_sequence is None
+        ):
+            raise MigrationLeaseLost(migration_id)
+
+        items: list[EmbeddingMigrationItem] = []
+        for event in events:
+            if (
+                event.sequence <= migration.applied_sequence
+                or event.sequence > migration.catch_up_high_water_sequence
+            ):
+                raise ValueError("Catch-up event is outside the unacknowledged range")
+            item = session.scalar(
+                select(EmbeddingMigrationItem).where(
+                    EmbeddingMigrationItem.migration_id == migration_id,
+                    EmbeddingMigrationItem.phase == "catch_up",
+                    EmbeddingMigrationItem.event_sequence == event.sequence,
+                )
+            )
+            if item is None:
+                item = EmbeddingMigrationItem(
+                    migration_id=migration_id,
+                    document_id_snapshot=event.document_id_snapshot,
+                    document_version=event.document_version,
+                    content_hash=event.content_hash,
+                    event_sequence=event.sequence,
+                    phase="catch_up",
+                    status=EmbeddingMigrationItemStatus.PENDING.value,
+                    created_at=current_time,
+                    updated_at=current_time,
+                )
+                session.add(item)
+            elif item.document_id_snapshot != event.document_id_snapshot:
+                raise ValueError("Catch-up item identity conflicts with the journal event")
+            items.append(item)
+        session.flush()
+        return [_item_snapshot(item) for item in items]
+
+
+def claim_embedding_migration_catch_up_item(
+    engine: Engine,
+    item_id: str,
+    *,
+    expected_lease_owner: str,
+    expected_fencing_token: int,
+) -> EmbeddingMigrationItemSnapshot | None:
+    with Session(engine) as session, session.begin():
+        _begin_session_immediate(session)
+        current_time = utc_now()
+        valid_lease = (
+            select(EmbeddingMigration.id)
+            .where(
+                EmbeddingMigration.id == EmbeddingMigrationItem.migration_id,
+                EmbeddingMigration.lease_owner == expected_lease_owner,
+                EmbeddingMigration.fencing_token == expected_fencing_token,
+                EmbeddingMigration.lease_expires_at > current_time,
+                EmbeddingMigration.state == EmbeddingMigrationState.CATCHING_UP.value,
+                EmbeddingMigration.catch_up_high_water_sequence
+                >= EmbeddingMigrationItem.event_sequence,
+                EmbeddingMigration.applied_sequence < EmbeddingMigrationItem.event_sequence,
+            )
+            .exists()
+        )
+        result = session.execute(
+            update(EmbeddingMigrationItem)
+            .where(
+                EmbeddingMigrationItem.id == item_id,
+                EmbeddingMigrationItem.phase == "catch_up",
+                EmbeddingMigrationItem.status.in_(
+                    [
+                        EmbeddingMigrationItemStatus.PENDING.value,
+                        EmbeddingMigrationItemStatus.PROCESSING.value,
+                        EmbeddingMigrationItemStatus.FAILED.value,
+                        EmbeddingMigrationItemStatus.INTERRUPTED.value,
+                    ]
+                ),
+                valid_lease,
+            )
+            .values(
+                status=EmbeddingMigrationItemStatus.PROCESSING.value,
+                attempt_count=EmbeddingMigrationItem.attempt_count + 1,
+                started_at=current_time,
+                finished_at=None,
+                last_error_code=None,
+                last_error_message=None,
+                updated_at=current_time,
+            )
+        )
+        if _update_rowcount(result) != 1:
+            row = session.get(EmbeddingMigrationItem, item_id)
+            if row is None:
+                raise MigrationItemNotFound(item_id)
+            migration = session.get(EmbeddingMigration, row.migration_id)
+            if migration is None:
+                raise MigrationNotFound(row.migration_id)
+            if (
+                migration.lease_owner != expected_lease_owner
+                or migration.fencing_token != expected_fencing_token
+                or migration.lease_expires_at is None
+                or migration.lease_expires_at <= current_time
+            ):
+                raise MigrationLeaseLost(row.migration_id)
+            return None
+        row = session.get(EmbeddingMigrationItem, item_id, populate_existing=True)
+        if row is None:
+            raise MigrationItemNotFound(item_id)
+        return _item_snapshot(row)
+
+
+def complete_embedding_migration_catch_up_item(
+    engine: Engine,
+    item_id: str,
+    config: EmbeddingConfigurationData,
+    *,
+    expected_lease_owner: str,
+    expected_fencing_token: int,
+    terminal_status: str,
+    reconciled_version: int | None,
+    reconciled_content_hash: str | None,
+) -> EmbeddingMigrationItemSnapshot:
+    if terminal_status not in {
+        EmbeddingMigrationItemStatus.SUCCEEDED.value,
+        EmbeddingMigrationItemStatus.SUPERSEDED.value,
+    }:
+        raise ValueError("Catch-up completion requires a terminal status")
+    with Session(engine) as session, session.begin():
+        _begin_session_immediate(session)
+        current_time = utc_now()
+        item = session.get(EmbeddingMigrationItem, item_id)
+        if item is None:
+            raise MigrationItemNotFound(item_id)
+        migration = session.get(EmbeddingMigration, item.migration_id)
+        if migration is None:
+            raise MigrationNotFound(item.migration_id)
+        if (
+            migration.lease_owner != expected_lease_owner
+            or migration.fencing_token != expected_fencing_token
+            or migration.lease_expires_at is None
+            or migration.lease_expires_at <= current_time
+            or migration.state != EmbeddingMigrationState.CATCHING_UP.value
+            or migration.catch_up_high_water_sequence is None
+            or item.phase != "catch_up"
+            or item.status != EmbeddingMigrationItemStatus.PROCESSING.value
+            or item.event_sequence is None
+            or item.event_sequence <= migration.applied_sequence
+            or item.event_sequence > migration.catch_up_high_water_sequence
+        ):
+            raise MigrationLeaseLost(migration.id)
+
+        next_event_sequence = session.scalar(
+            select(func.min(DocumentChangeEvent.sequence)).where(
+                DocumentChangeEvent.sequence > migration.applied_sequence
+            )
+        )
+        if next_event_sequence != item.event_sequence:
+            raise MigrationLeaseLost(migration.id)
+        event = session.get(DocumentChangeEvent, item.event_sequence)
+        if event is None or event.document_id_snapshot != item.document_id_snapshot:
+            raise MigrationLeaseLost(migration.id)
+
+        effective_status = terminal_status
+        document = session.get(Document, item.document_id_snapshot)
+        has_newer_event = session.scalar(
+            select(DocumentChangeEvent.sequence)
+            .where(
+                DocumentChangeEvent.document_id_snapshot == item.document_id_snapshot,
+                DocumentChangeEvent.sequence > migration.catch_up_high_water_sequence,
+            )
+            .limit(1)
+        )
+        if terminal_status == EmbeddingMigrationItemStatus.SUCCEEDED.value:
+            if reconciled_version is None:
+                if document is not None and document.status == DocumentStatus.READY.value:
+                    effective_status = EmbeddingMigrationItemStatus.SUPERSEDED.value
+            elif (
+                document is None
+                or document.status != DocumentStatus.READY.value
+                or document.version != reconciled_version
+                or document.content_hash != reconciled_content_hash
+            ):
+                effective_status = EmbeddingMigrationItemStatus.SUPERSEDED.value
+            if has_newer_event is not None:
+                effective_status = EmbeddingMigrationItemStatus.SUPERSEDED.value
+
+        if effective_status == EmbeddingMigrationItemStatus.SUCCEEDED.value:
+            target = session.get(EmbeddingConfiguration, config.configuration_id)
+            if (
+                migration.target_configuration_id != config.configuration_id
+                or migration.frozen_target_configuration_json != config.configuration_json
+                or target is None
+                or target.lifecycle_state != "building"
+                or target.configuration_json != config.configuration_json
+            ):
+                raise InvalidMigrationTargetIdentity(
+                    "Catch-up target is not registered as the frozen building configuration"
+                )
+            if reconciled_version is not None and document is not None:
+                state = session.get(
+                    DocumentIndexState,
+                    (item.document_id_snapshot, config.configuration_id),
+                )
+                if state is None:
+                    state = DocumentIndexState(
+                        document_id=item.document_id_snapshot,
+                        configuration_id=config.configuration_id,
+                        model_name=config.model_name,
+                        model_digest=config.model_digest,
+                        vector_dimension=config.vector_dimension,
+                        document_version=reconciled_version,
+                        content_hash=reconciled_content_hash,
+                        status=DocumentIndexStatus.INDEXED.value,
+                        attempt_count=0,
+                        last_indexed_at=current_time,
+                        updated_at=current_time,
+                    )
+                    session.add(state)
+                else:
+                    if state.document_version > reconciled_version or (
+                        state.document_version == reconciled_version
+                        and state.content_hash != reconciled_content_hash
+                    ):
+                        raise InvalidMigrationTargetIdentity(
+                            "Catch-up cannot replace a newer or conflicting target document state"
+                        )
+                    state.model_name = config.model_name
+                    state.model_digest = config.model_digest
+                    state.vector_dimension = config.vector_dimension
+                    state.document_version = reconciled_version
+                    state.content_hash = reconciled_content_hash
+                    state.status = DocumentIndexStatus.INDEXED.value
+                    state.last_indexed_at = current_time
+                    state.error_code = None
+                    state.error_message = None
+                    state.updated_at = current_time
+
+        item.status = effective_status
+        item.finished_at = current_time
+        item.last_error_code = None
+        item.last_error_message = None
+        item.updated_at = current_time
+        migration.applied_sequence = item.event_sequence
+        migration.updated_at = current_time
+        session.flush()
+        return _item_snapshot(item)
+
+
+def checkpoint_embedding_migration_catch_up_high_water(
+    engine: Engine,
+    migration_id: str,
+    through_sequence: int,
+    *,
+    expected_lease_owner: str,
+    expected_fencing_token: int,
+) -> EmbeddingMigrationSnapshot:
+    if through_sequence < 0:
+        raise ValueError("Catch-up high-water sequence cannot be negative")
+    with Session(engine) as session, session.begin():
+        _begin_session_immediate(session)
+        current_time = utc_now()
+        migration = session.get(EmbeddingMigration, migration_id)
+        if migration is None:
+            raise MigrationNotFound(migration_id)
+        if (
+            migration.lease_owner != expected_lease_owner
+            or migration.fencing_token != expected_fencing_token
+            or migration.lease_expires_at is None
+            or migration.lease_expires_at <= current_time
+            or migration.state != EmbeddingMigrationState.CATCHING_UP.value
+            or migration.catch_up_high_water_sequence != through_sequence
+            or migration.applied_sequence > through_sequence
+        ):
+            raise MigrationLeaseLost(migration_id)
+        pending_sequence = session.scalar(
+            select(func.min(DocumentChangeEvent.sequence)).where(
+                DocumentChangeEvent.sequence > migration.applied_sequence,
+                DocumentChangeEvent.sequence <= through_sequence,
+            )
+        )
+        if pending_sequence is not None:
+            raise MigrationLeaseLost(migration_id)
+        migration.applied_sequence = through_sequence
+        migration.updated_at = current_time
+        session.flush()
+        return _migration_snapshot(migration)
+
+
+def list_snapshot_migration_work_items(
+    engine: Engine,
+    migration_id: str,
+    snapshot_generation: int,
+    *,
+    after_id: str | None = None,
+    limit: int = 100,
+) -> list[EmbeddingMigrationItemSnapshot]:
+    if not 1 <= limit <= 1000:
+        raise ValueError("Migration item page size must be between 1 and 1000")
+    query = select(EmbeddingMigrationItem).where(
+        EmbeddingMigrationItem.migration_id == migration_id,
+        EmbeddingMigrationItem.phase == "snapshot",
+        EmbeddingMigrationItem.snapshot_generation == snapshot_generation,
+        EmbeddingMigrationItem.status.in_(
+            [
+                EmbeddingMigrationItemStatus.PENDING.value,
+                EmbeddingMigrationItemStatus.PROCESSING.value,
+                EmbeddingMigrationItemStatus.FAILED.value,
+                EmbeddingMigrationItemStatus.INTERRUPTED.value,
+            ]
+        ),
+    )
+    if after_id is not None:
+        query = query.where(EmbeddingMigrationItem.id > after_id)
+    query = query.order_by(EmbeddingMigrationItem.id).limit(limit)
+    with Session(engine) as session:
+        return [_item_snapshot(row) for row in session.scalars(query).all()]
+
+
+def snapshot_document_is_current(
+    engine: Engine,
+    document_id_snapshot: str,
+    document_version: int,
+    content_hash: str,
+    snapshot_high_water_sequence: int,
+) -> bool:
+    with Session(engine) as session:
+        document = session.get(Document, document_id_snapshot)
+        if (
+            document is None
+            or document.status != DocumentStatus.READY.value
+            or document.version != document_version
+            or document.content_hash != content_hash
+        ):
+            return False
+        return (
+            session.scalar(
+                select(DocumentChangeEvent.sequence)
+                .where(
+                    DocumentChangeEvent.document_id_snapshot == document_id_snapshot,
+                    DocumentChangeEvent.sequence > snapshot_high_water_sequence,
+                )
+                .limit(1)
+            )
+            is None
+        )
+
+
+def claim_embedding_migration_item(
+    engine: Engine,
+    item_id: str,
+    *,
+    expected_snapshot_generation: int,
+    expected_lease_owner: str,
+    expected_fencing_token: int,
+) -> EmbeddingMigrationItemSnapshot | None:
+    with Session(engine) as session, session.begin():
+        _begin_session_immediate(session)
+        current_time = utc_now()
+        valid_lease = (
+            select(EmbeddingMigration.id)
+            .where(
+                EmbeddingMigration.id == EmbeddingMigrationItem.migration_id,
+                EmbeddingMigration.lease_owner == expected_lease_owner,
+                EmbeddingMigration.fencing_token == expected_fencing_token,
+                EmbeddingMigration.lease_expires_at > current_time,
+                EmbeddingMigration.state == EmbeddingMigrationState.SNAPSHOT_INDEXING.value,
+                EmbeddingMigration.snapshot_complete.is_(True),
+                EmbeddingMigration.snapshot_generation == expected_snapshot_generation,
+            )
+            .exists()
+        )
+        result = session.execute(
+            update(EmbeddingMigrationItem)
+            .where(
+                EmbeddingMigrationItem.id == item_id,
+                EmbeddingMigrationItem.phase == "snapshot",
+                EmbeddingMigrationItem.snapshot_generation == expected_snapshot_generation,
+                EmbeddingMigrationItem.status.in_(
+                    [
+                        EmbeddingMigrationItemStatus.PENDING.value,
+                        EmbeddingMigrationItemStatus.PROCESSING.value,
+                        EmbeddingMigrationItemStatus.FAILED.value,
+                        EmbeddingMigrationItemStatus.INTERRUPTED.value,
+                    ]
+                ),
+                valid_lease,
+            )
+            .values(
+                status=EmbeddingMigrationItemStatus.PROCESSING.value,
+                attempt_count=EmbeddingMigrationItem.attempt_count + 1,
+                started_at=current_time,
+                finished_at=None,
+                last_error_code=None,
+                last_error_message=None,
+                updated_at=current_time,
+            )
+        )
+        if _update_rowcount(result) != 1:
+            row = session.get(EmbeddingMigrationItem, item_id)
+            if row is None:
+                raise MigrationItemNotFound(item_id)
+            migration = session.get(EmbeddingMigration, row.migration_id)
+            if migration is None:
+                raise MigrationNotFound(row.migration_id)
+            if (
+                migration.lease_owner != expected_lease_owner
+                or migration.fencing_token != expected_fencing_token
+                or migration.lease_expires_at is None
+                or migration.lease_expires_at <= current_time
+            ):
+                raise MigrationLeaseLost(row.migration_id)
+            return None
+        row = session.get(EmbeddingMigrationItem, item_id, populate_existing=True)
+        if row is None:
+            raise MigrationItemNotFound(item_id)
+        return _item_snapshot(row)
+
+
+def complete_embedding_migration_snapshot_item(
+    engine: Engine,
+    item_id: str,
+    config: EmbeddingConfigurationData,
+    *,
+    expected_lease_owner: str,
+    expected_fencing_token: int,
+    expected_document_version: int,
+    expected_content_hash: str,
+) -> bool:
+    with Session(engine) as session, session.begin():
+        _begin_session_immediate(session)
+        current_time = utc_now()
+        item = session.get(EmbeddingMigrationItem, item_id)
+        if item is None:
+            raise MigrationItemNotFound(item_id)
+        migration = session.get(EmbeddingMigration, item.migration_id)
+        if migration is None:
+            raise MigrationNotFound(item.migration_id)
+        if (
+            migration.lease_owner != expected_lease_owner
+            or migration.fencing_token != expected_fencing_token
+            or migration.lease_expires_at is None
+            or migration.lease_expires_at <= current_time
+            or migration.state != EmbeddingMigrationState.SNAPSHOT_INDEXING.value
+            or not migration.snapshot_complete
+            or item.phase != "snapshot"
+            or item.snapshot_generation != migration.snapshot_generation
+            or item.status != EmbeddingMigrationItemStatus.PROCESSING.value
+            or item.document_version != expected_document_version
+            or item.content_hash != expected_content_hash
+            or migration.snapshot_high_water_sequence is None
+        ):
+            raise MigrationLeaseLost(migration.id)
+
+        document = session.get(Document, item.document_id_snapshot)
+        has_post_watermark_event = session.scalar(
+            select(DocumentChangeEvent.sequence)
+            .where(
+                DocumentChangeEvent.document_id_snapshot == item.document_id_snapshot,
+                DocumentChangeEvent.sequence > migration.snapshot_high_water_sequence,
+            )
+            .limit(1)
+        )
+        if (
+            document is None
+            or document.status != DocumentStatus.READY.value
+            or document.version != expected_document_version
+            or document.content_hash != expected_content_hash
+            or has_post_watermark_event is not None
+        ):
+            item.status = EmbeddingMigrationItemStatus.SUPERSEDED.value
+            item.finished_at = current_time
+            item.updated_at = current_time
+            session.flush()
+            return False
+
+        target = session.get(EmbeddingConfiguration, config.configuration_id)
+        if (
+            migration.target_configuration_id != config.configuration_id
+            or migration.frozen_target_configuration_json != config.configuration_json
+            or target is None
+            or target.lifecycle_state != "building"
+            or target.configuration_json != config.configuration_json
+        ):
+            raise InvalidMigrationTargetIdentity("Snapshot target is not registered as building")
+        state = session.get(
+            DocumentIndexState,
+            (item.document_id_snapshot, config.configuration_id),
+        )
+        if state is None:
+            state = DocumentIndexState(
+                document_id=item.document_id_snapshot,
+                configuration_id=config.configuration_id,
+                model_name=config.model_name,
+                model_digest=config.model_digest,
+                vector_dimension=config.vector_dimension,
+                document_version=expected_document_version,
+                content_hash=expected_content_hash,
+                status=DocumentIndexStatus.INDEXED.value,
+                attempt_count=0,
+                last_indexed_at=current_time,
+                updated_at=current_time,
+            )
+            session.add(state)
+        elif state.document_version > expected_document_version or (
+            state.document_version == expected_document_version
+            and state.content_hash != expected_content_hash
+        ):
+            raise InvalidMigrationTargetIdentity(
+                "Target indexing state is newer than or conflicts with the snapshot document"
+            )
+        else:
+            state.model_name = config.model_name
+            state.model_digest = config.model_digest
+            state.vector_dimension = config.vector_dimension
+            state.document_version = expected_document_version
+            state.content_hash = expected_content_hash
+            state.status = DocumentIndexStatus.INDEXED.value
+            state.last_indexed_at = current_time
+            state.error_code = None
+            state.error_message = None
+            state.updated_at = current_time
+
+        item.status = EmbeddingMigrationItemStatus.SUCCEEDED.value
+        item.finished_at = current_time
+        item.updated_at = current_time
+        session.flush()
+        return True
 
 
 def get_embedding_migration_item(
@@ -874,13 +1536,6 @@ def list_document_change_events(
     )
     with Session(engine) as session:
         rows = list(session.scalars(query).all())
-    expected_sequence = after_sequence + 1
-    for row in rows:
-        if row.sequence != expected_sequence:
-            raise DocumentChangeEventGap(expected_sequence, through_sequence, row.sequence)
-        expected_sequence += 1
-    if expected_sequence <= through_sequence and len(rows) < limit:
-        raise DocumentChangeEventGap(expected_sequence, through_sequence, None)
     return [_event_snapshot(row) for row in rows]
 
 
@@ -901,6 +1556,10 @@ def acquire_vector_work_claim(
     owner_id: str,
     *,
     lease_seconds: int,
+    operation_kind: str | VectorWorkOperationKind | None = None,
+    expected_document_version: int | None = None,
+    expected_content_hash: str | None = None,
+    through_sequence: int | None = None,
     now: datetime | None = None,
 ) -> VectorWorkClaimSnapshot | None:
     _validate_lease_seconds(lease_seconds)
@@ -909,11 +1568,53 @@ def acquire_vector_work_claim(
         raise ValueError("Invalid vector-work claim owner kind")
     if not owner_id:
         raise ValueError("Vector-work claim owner ID is required")
+    operation = (
+        operation_kind.value
+        if isinstance(operation_kind, VectorWorkOperationKind)
+        else operation_kind
+    )
+    if operation is not None and operation not in {
+        value.value for value in VectorWorkOperationKind
+    }:
+        raise ValueError("Invalid vector-work operation kind")
+    snapshot_identity_supplied = any(
+        value is not None
+        for value in (expected_document_version, expected_content_hash, through_sequence)
+    )
+    if snapshot_identity_supplied and (
+        expected_document_version is None
+        or expected_content_hash is None
+        or through_sequence is None
+        or operation != VectorWorkOperationKind.UPSERT.value
+        or kind != VectorWorkOwnerKind.MIGRATION.value
+    ):
+        raise ValueError("Snapshot validation requires a migration upsert claim identity")
     table = cast(Table, DocumentVectorWorkClaim.__table__)
     connection = _begin_immediate(engine)
     try:
         current_time = now or utc_now()
         expires_at = current_time + timedelta(seconds=lease_seconds)
+        if snapshot_identity_supplied:
+            document_is_current = connection.execute(
+                select(Document.id).where(
+                    Document.id == document_id_snapshot,
+                    Document.status == DocumentStatus.READY.value,
+                    Document.version == expected_document_version,
+                    Document.content_hash == expected_content_hash,
+                )
+            ).first()
+            has_post_watermark_event = connection.execute(
+                select(DocumentChangeEvent.sequence)
+                .where(
+                    DocumentChangeEvent.document_id_snapshot == document_id_snapshot,
+                    DocumentChangeEvent.sequence > through_sequence,
+                )
+                .limit(1)
+            ).first()
+            if document_is_current is None or has_post_watermark_event is not None:
+                connection.commit()
+                raise VectorWorkDocumentChanged(document_id_snapshot)
+
         row = (
             connection.execute(
                 select(table).where(table.c.document_id_snapshot == document_id_snapshot)
@@ -928,9 +1629,13 @@ def acquire_vector_work_claim(
                 "owner_id": owner_id,
                 "fencing_token": 1,
                 "lease_expires_at": expires_at,
-                "operation_kind": None,
-                "operation_state": VectorWorkOperationState.IDLE.value,
-                "operation_started_at": None,
+                "operation_kind": operation,
+                "operation_state": (
+                    VectorWorkOperationState.IN_FLIGHT.value
+                    if operation
+                    else VectorWorkOperationState.IDLE.value
+                ),
+                "operation_started_at": current_time if operation else None,
                 "created_at": current_time,
                 "updated_at": current_time,
             }
@@ -977,9 +1682,13 @@ def acquire_vector_work_claim(
                 owner_id=owner_id,
                 fencing_token=next_token,
                 lease_expires_at=expires_at,
-                operation_kind=None,
-                operation_state=VectorWorkOperationState.IDLE.value,
-                operation_started_at=None,
+                operation_kind=operation,
+                operation_state=(
+                    VectorWorkOperationState.IN_FLIGHT.value
+                    if operation
+                    else VectorWorkOperationState.IDLE.value
+                ),
+                operation_started_at=current_time if operation else None,
                 updated_at=current_time,
             )
         )
@@ -989,9 +1698,13 @@ def acquire_vector_work_claim(
             "owner_id": owner_id,
             "fencing_token": next_token,
             "lease_expires_at": expires_at,
-            "operation_kind": None,
-            "operation_state": VectorWorkOperationState.IDLE.value,
-            "operation_started_at": None,
+            "operation_kind": operation,
+            "operation_state": (
+                VectorWorkOperationState.IN_FLIGHT.value
+                if operation
+                else VectorWorkOperationState.IDLE.value
+            ),
+            "operation_started_at": current_time if operation else None,
             "created_at": row["created_at"],
             "updated_at": current_time,
         }
@@ -1119,6 +1832,58 @@ def mark_vector_work_in_flight(
                 operation_kind=operation,
                 operation_state=VectorWorkOperationState.IN_FLIGHT.value,
                 operation_started_at=current_time,
+                updated_at=current_time,
+            )
+        )
+        if _update_rowcount(result) != 1:
+            connection.rollback()
+            raise VectorWorkClaimLost(document_id_snapshot)
+        row = (
+            connection.execute(
+                select(table).where(table.c.document_id_snapshot == document_id_snapshot)
+            )
+            .mappings()
+            .one()
+        )
+        snapshot = _claim_snapshot(row)
+        connection.commit()
+        return snapshot
+    except Exception:
+        if connection.in_transaction():
+            connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def complete_vector_work_claim(
+    engine: Engine,
+    document_id_snapshot: str,
+    owner_kind: str | VectorWorkOwnerKind,
+    owner_id: str,
+    fencing_token: int,
+    *,
+    now: datetime | None = None,
+) -> VectorWorkClaimSnapshot:
+    kind = owner_kind.value if isinstance(owner_kind, VectorWorkOwnerKind) else owner_kind
+    table = cast(Table, DocumentVectorWorkClaim.__table__)
+    connection = _begin_immediate(engine)
+    try:
+        current_time = now or utc_now()
+        result = connection.execute(
+            update(table)
+            .where(
+                table.c.document_id_snapshot == document_id_snapshot,
+                table.c.owner_kind == kind,
+                table.c.owner_id == owner_id,
+                table.c.fencing_token == fencing_token,
+                table.c.lease_expires_at > current_time,
+                table.c.operation_state == VectorWorkOperationState.IN_FLIGHT.value,
+            )
+            .values(
+                operation_kind=None,
+                operation_state=VectorWorkOperationState.IDLE.value,
+                operation_started_at=None,
                 updated_at=current_time,
             )
         )

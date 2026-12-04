@@ -12,6 +12,7 @@ from app.db.database import Engine
 from app.db.models import (
     Chunk,
     Document,
+    DocumentChangeEventKind,
     IngestionRun,
     IngestionStatus,
     Source,
@@ -21,6 +22,7 @@ from app.services.chunker import ChunkResult
 from app.services.extractor import ExtractedContent
 from app.services.fetcher import FetchedPage
 from app.services.indexing_persistence import mark_states_for_document_mutation
+from app.services.migration_persistence import record_document_change_event
 from app.services.url_security import normalize_url, validate_url_syntax
 
 
@@ -237,6 +239,7 @@ def persist_ingestion_result(
         previous_hash: str | None = None
         duplicate = False
         chunks_created = 0
+        document_event_kind: DocumentChangeEventKind | None = None
         status = IngestionStatus.SUCCEEDED.value
 
         if document and document.content_hash == content_hash:
@@ -269,6 +272,7 @@ def persist_ingestion_result(
                 document.source_id = source.id
             mark_states_for_document_mutation(session, document)
             chunks_created = len(chunks)
+            document_event_kind = DocumentChangeEventKind.UPSERT
         else:
             duplicate_document = session.scalar(
                 select(Document).where(Document.content_hash == content_hash)
@@ -301,6 +305,7 @@ def persist_ingestion_result(
                 session.flush()
                 mark_states_for_document_mutation(session, document)
                 chunks_created = len(chunks)
+                document_event_kind = DocumentChangeEventKind.UPSERT
 
         if chunks_created:
             session.add_all(
@@ -318,6 +323,15 @@ def persist_ingestion_result(
                     )
                     for chunk in chunks
                 ]
+            )
+        if document_event_kind is not None:
+            session.flush()
+            record_document_change_event(
+                session,
+                document.id,
+                document_event_kind,
+                document_version=document.version,
+                content_hash=document.content_hash,
             )
 
         timestamp = utc_now()

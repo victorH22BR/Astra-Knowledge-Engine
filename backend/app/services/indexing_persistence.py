@@ -14,6 +14,7 @@ from app.db.models import (
     DocumentIndexState,
     DocumentIndexStatus,
     DocumentStatus,
+    DocumentVectorWorkClaim,
     IndexingControl,
     IndexingItemStatus,
     IndexingRun,
@@ -21,6 +22,8 @@ from app.db.models import (
     IndexingRunKind,
     IndexingRunStatus,
     VectorCleanupOutbox,
+    VectorWorkOperationState,
+    VectorWorkOwnerKind,
     utc_now,
 )
 from app.db.models import (
@@ -165,6 +168,12 @@ def configuration_for_digest(
             .order_by(EmbeddingConfigurationRow.created_at.desc())
             .limit(1)
         )
+        return _configuration_snapshot(row) if row else None
+
+
+def configuration_by_id(engine: Engine, configuration_id: str) -> ConfigurationSnapshot | None:
+    with Session(engine) as session:
+        row = session.get(EmbeddingConfigurationRow, configuration_id)
         return _configuration_snapshot(row) if row else None
 
 
@@ -1169,14 +1178,44 @@ def due_cleanup_work(engine: Engine, *, limit: int = 25) -> list[CleanupWork]:
         return [CleanupWork(id=row.id, document_id=row.document_id_snapshot) for row in rows]
 
 
-def complete_cleanup(engine: Engine, outbox_id: str) -> None:
+def complete_cleanup(
+    engine: Engine,
+    outbox_id: str,
+    *,
+    expected_owner_id: str,
+    expected_fencing_token: int,
+) -> bool:
     with Session(engine) as session, session.begin():
-        row = session.get(VectorCleanupOutbox, outbox_id)
-        if row and row.processed_at is None:
-            row.processed_at = utc_now()
-            row.last_attempt_at = row.processed_at
-            row.last_error_code = None
-            row.last_error_message = None
+        current_time = utc_now()
+        valid_claim = (
+            select(DocumentVectorWorkClaim.document_id_snapshot)
+            .where(
+                DocumentVectorWorkClaim.document_id_snapshot
+                == VectorCleanupOutbox.document_id_snapshot,
+                DocumentVectorWorkClaim.owner_kind == VectorWorkOwnerKind.OUTBOX.value,
+                DocumentVectorWorkClaim.owner_id == expected_owner_id,
+                DocumentVectorWorkClaim.fencing_token == expected_fencing_token,
+                DocumentVectorWorkClaim.lease_expires_at > current_time,
+                DocumentVectorWorkClaim.operation_state == VectorWorkOperationState.IDLE.value,
+                DocumentVectorWorkClaim.operation_kind.is_(None),
+            )
+            .exists()
+        )
+        result = session.execute(
+            update(VectorCleanupOutbox)
+            .where(
+                VectorCleanupOutbox.id == outbox_id,
+                VectorCleanupOutbox.processed_at.is_(None),
+                valid_claim,
+            )
+            .values(
+                processed_at=current_time,
+                last_attempt_at=current_time,
+                last_error_code=None,
+                last_error_message=None,
+            )
+        )
+        return bool(result.rowcount == 1)
 
 
 def fail_cleanup(engine: Engine, outbox_id: str, code: str, message: str) -> None:

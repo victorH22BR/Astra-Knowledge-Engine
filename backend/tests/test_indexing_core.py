@@ -16,9 +16,11 @@ from app.db.models import (
     Chunk,
     Document,
     DocumentIndexState,
+    DocumentVectorWorkClaim,
     IndexingRun,
     IndexingRunItem,
     VectorCleanupOutbox,
+    VectorWorkOperationState,
     utc_now,
 )
 from app.db.models import (
@@ -780,6 +782,11 @@ async def test_deletion_outbox_cleans_every_registered_collection(settings, tmp_
         with Session(engine) as session:
             cleanup = session.query(VectorCleanupOutbox).one()
             assert cleanup.processed_at is not None
+            claim = session.get(DocumentVectorWorkClaim, document_id)
+            assert claim is not None
+            assert claim.owner_id is None
+            assert claim.operation_state == VectorWorkOperationState.IDLE.value
+            assert claim.fencing_token == 2
         for config in (first_config, second_config):
             assert not await qdrant.retrieve_points(
                 config.collection_name, [point_id_for_chunk(chunk_id)]
@@ -787,6 +794,225 @@ async def test_deletion_outbox_cleans_every_registered_collection(settings, tmp_
     finally:
         await manager.shutdown()
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_collection_lookup_failure_releases_cleanup_claim_for_retry(
+    settings, tmp_path, monkeypatch
+):
+    engine = create_database_engine(f"sqlite:///{tmp_path / 'cleanup-lookup-failure.db'}")
+    initialize_database(engine)
+    document, chunk = _document("doc-lookup-cleanup", str(uuid.uuid4()), "delete me")
+    document_id = document.id
+    chunk_id = chunk.id
+    header = IndexingDocumentHeader(
+        id=document_id,
+        source_id=None,
+        title=document.title,
+        normalized_url=document.normalized_url,
+        content_hash=document.content_hash,
+        version=document.version,
+        chunk_count=1,
+        status="ready",
+    )
+    chunk_snapshot = ChunkSnapshot(
+        id=chunk.id,
+        chunk_index=chunk.chunk_index,
+        text=chunk.text,
+        content_hash=chunk.content_hash,
+    )
+    with Session(engine) as session, session.begin():
+        session.add(document)
+        session.flush()
+        session.add(chunk)
+
+    config = create_embedding_configuration("cleanup-model", _digest("lookup"), 2)
+    qdrant = QdrantIndexService(settings, client=QdrantClient(":memory:"))
+    register_building_configuration(engine, config)
+    await qdrant.ensure_bootstrap_collection(config)
+    await qdrant.upsert_and_verify(config, header, [chunk_snapshot], [[0.1, 0.2]], "now")
+    real_collection_exists = qdrant.client.collection_exists
+    real_delete = qdrant.client.delete
+    delete_calls = 0
+    lookup_failed = False
+    errors = []
+
+    def fail_first_lookup(collection_name):
+        nonlocal lookup_failed
+        if not lookup_failed:
+            lookup_failed = True
+            raise RuntimeError("temporary collection lookup failure")
+        return real_collection_exists(collection_name)
+
+    def count_delete_calls(*args, **kwargs):
+        nonlocal delete_calls
+        delete_calls += 1
+        return real_delete(*args, **kwargs)
+
+    monkeypatch.setattr(qdrant.client, "collection_exists", fail_first_lookup)
+    monkeypatch.setattr(qdrant.client, "delete", count_delete_calls)
+    real_delete_document_points = qdrant.delete_document_points
+
+    async def record_cleanup_error(collection_name, target_document_id):
+        try:
+            await real_delete_document_points(collection_name, target_document_id)
+        except QdrantIndexError as exc:
+            errors.append((exc.outcome_uncertain, exc.write_completed))
+            raise
+
+    monkeypatch.setattr(qdrant, "delete_document_points", record_cleanup_error)
+    manager = IndexingManager(
+        engine,
+        settings,
+        embedding_client=FakeEmbeddingClient(_digest("lookup")),
+        qdrant_service=qdrant,
+    )
+    try:
+        with Session(engine) as session, session.begin():
+            schedule_vector_cleanup(session, document_id)
+            session.delete(session.get(Document, document_id))
+
+        await manager.process_cleanup_once()
+        with Session(engine) as session:
+            outbox = session.query(VectorCleanupOutbox).one()
+            claim = session.get(DocumentVectorWorkClaim, document_id)
+            assert errors == [(False, False)]
+            assert delete_calls == 0
+            assert outbox.processed_at is None
+            assert outbox.attempt_count == 1
+            assert claim is not None
+            assert claim.owner_id is None
+            assert claim.operation_state == VectorWorkOperationState.IDLE.value
+            assert claim.fencing_token == 1
+        assert await qdrant.retrieve_points(config.collection_name, [point_id_for_chunk(chunk_id)])
+
+        with Session(engine) as session, session.begin():
+            outbox = session.query(VectorCleanupOutbox).one()
+            outbox.next_attempt_at = utc_now()
+        await manager.process_cleanup_once()
+
+        with Session(engine) as session:
+            outbox = session.query(VectorCleanupOutbox).one()
+            claim = session.get(DocumentVectorWorkClaim, document_id)
+            assert outbox.processed_at is not None
+            assert claim is not None
+            assert claim.owner_id is None
+            assert claim.operation_state == VectorWorkOperationState.IDLE.value
+            assert claim.fencing_token == 2
+        assert delete_calls == 1
+        assert not await qdrant.retrieve_points(
+            config.collection_name, [point_id_for_chunk(chunk_id)]
+        )
+    finally:
+        await manager.shutdown()
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_cleanup_delete_quarantines_claim(settings, tmp_path, monkeypatch):
+    engine = create_database_engine(f"sqlite:///{tmp_path / 'cleanup-ambiguous.db'}")
+    initialize_database(engine)
+    document, chunk = _document("doc-ambiguous-cleanup", str(uuid.uuid4()), "delete me")
+    document_id = document.id
+    chunk_id = chunk.id
+    header = IndexingDocumentHeader(
+        id=document_id,
+        source_id=None,
+        title=document.title,
+        normalized_url=document.normalized_url,
+        content_hash=document.content_hash,
+        version=document.version,
+        chunk_count=1,
+        status="ready",
+    )
+    chunk_snapshot = ChunkSnapshot(
+        id=chunk.id,
+        chunk_index=0,
+        text=chunk.text,
+        content_hash=chunk.content_hash,
+    )
+    with Session(engine) as session, session.begin():
+        session.add(document)
+        session.flush()
+        session.add(chunk)
+
+    config = create_embedding_configuration("cleanup-model", _digest("ambiguous"), 2)
+    qdrant = QdrantIndexService(settings, client=QdrantClient(":memory:"))
+    register_building_configuration(engine, config)
+    await qdrant.ensure_bootstrap_collection(config)
+    await qdrant.upsert_and_verify(config, header, [chunk_snapshot], [[0.1, 0.2]], "now")
+    real_delete = qdrant.client.delete
+    delete_calls = 0
+    errors = []
+
+    def delete_then_lose_response(*args, **kwargs):
+        nonlocal delete_calls
+        delete_calls += 1
+        real_delete(*args, **kwargs)
+        raise RuntimeError("connection lost after delete may have completed")
+
+    monkeypatch.setattr(qdrant.client, "delete", delete_then_lose_response)
+    real_delete_document_points = qdrant.delete_document_points
+
+    async def record_cleanup_error(collection_name, target_document_id):
+        try:
+            await real_delete_document_points(collection_name, target_document_id)
+        except QdrantIndexError as exc:
+            errors.append((exc.outcome_uncertain, exc.write_completed))
+            raise
+
+    monkeypatch.setattr(qdrant, "delete_document_points", record_cleanup_error)
+    manager = IndexingManager(
+        engine,
+        settings,
+        embedding_client=FakeEmbeddingClient(_digest("ambiguous")),
+        qdrant_service=qdrant,
+    )
+    try:
+        with Session(engine) as session, session.begin():
+            schedule_vector_cleanup(session, document_id)
+            session.delete(session.get(Document, document_id))
+
+        await manager.process_cleanup_once()
+        with Session(engine) as session:
+            outbox = session.query(VectorCleanupOutbox).one()
+            claim = session.get(DocumentVectorWorkClaim, document_id)
+            assert errors == [(True, False)]
+            assert outbox.processed_at is None
+            assert outbox.attempt_count == 1
+            assert claim is not None
+            assert claim.owner_kind == "outbox"
+            assert claim.operation_state == VectorWorkOperationState.UNCERTAIN.value
+            assert claim.fencing_token == 1
+        assert delete_calls == 1
+        assert not await qdrant.retrieve_points(
+            config.collection_name, [point_id_for_chunk(chunk_id)]
+        )
+
+        with Session(engine) as session, session.begin():
+            session.query(VectorCleanupOutbox).one().next_attempt_at = utc_now()
+        await manager.process_cleanup_once()
+        with Session(engine) as session:
+            outbox = session.query(VectorCleanupOutbox).one()
+            claim = session.get(DocumentVectorWorkClaim, document_id)
+            assert outbox.processed_at is None
+            assert claim is not None
+            assert claim.owner_kind == "outbox"
+            assert claim.operation_state == VectorWorkOperationState.UNCERTAIN.value
+            assert claim.fencing_token == 1
+        assert delete_calls == 1
+    finally:
+        await manager.shutdown()
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_document_cleanup_safely_handles_missing_collection(settings):
+    qdrant = QdrantIndexService(settings, client=QdrantClient(":memory:"))
+    try:
+        await qdrant.delete_document_points("not-created", "document-id")
+    finally:
+        await qdrant.close()
 
 
 @pytest.mark.asyncio

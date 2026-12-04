@@ -125,16 +125,20 @@ class OllamaEmbeddingClient:
         self.settings = settings
         self.client_factory = client_factory
         self.cache_seconds = cache_seconds or settings.indexing_status_cache_seconds
-        self._model_cache: tuple[float, ModelDigest] | None = None
+        self._model_cache: dict[str, tuple[float, ModelDigest]] = {}
 
-    async def get_model_digest(self, *, force_refresh: bool = False) -> ModelDigest:
+    async def get_model_digest(
+        self,
+        *,
+        force_refresh: bool = False,
+        model_name: str | None = None,
+    ) -> ModelDigest:
         now = time.monotonic()
-        if (
-            not force_refresh
-            and self._model_cache
-            and now - self._model_cache[0] < self.cache_seconds
-        ):
-            return self._model_cache[1]
+        configured = (model_name or self.settings.ollama_embedding_model).strip()
+        normalized = _canonical_model_name(configured)
+        cached = self._model_cache.get(normalized)
+        if not force_refresh and cached and now - cached[0] < self.cache_seconds:
+            return cached[1]
 
         payload = await self._request_json("GET", "/api/tags")
         models = payload.get("models")
@@ -143,8 +147,6 @@ class OllamaEmbeddingClient:
                 "embedding_request_failed", "Ollama returned an invalid model list."
             )
 
-        configured = self.settings.ollama_embedding_model.strip()
-        normalized = _canonical_model_name(configured)
         matches: list[dict[str, Any]] = []
         for model in models:
             if not isinstance(model, dict):
@@ -169,7 +171,7 @@ class OllamaEmbeddingClient:
                 "embedding_request_failed", "Ollama returned an invalid model digest."
             )
         result = ModelDigest(configured.strip(), digest.lower())
-        self._model_cache = (now, result)
+        self._model_cache[normalized] = (now, result)
         return result
 
     async def embed(
@@ -178,21 +180,22 @@ class OllamaEmbeddingClient:
         *,
         document_prefix: str,
         expected_dimension: int | None = None,
+        model_name: str | None = None,
     ) -> list[list[float]]:
         if not inputs or any(not isinstance(value, str) or not value for value in inputs):
             raise EmbeddingError(
                 "invalid_embedding_response", "Embedding input must contain non-empty text."
             )
-        model_name = self.settings.ollama_embedding_model.strip()
+        requested_model = (model_name or self.settings.ollama_embedding_model).strip()
         payload = await self._request_json(
             "POST",
             "/api/embed",
             json={
-                "model": model_name,
+                "model": requested_model,
                 "input": [f"{document_prefix}{value}" for value in inputs],
                 "truncate": False,
             },
-            model_name=model_name,
+            model_name=requested_model,
         )
         vectors = payload.get("embeddings")
         if not isinstance(vectors, list) or len(vectors) != len(inputs):

@@ -567,6 +567,7 @@ class EmbeddingMigration(Base):
     snapshot_items_total: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     snapshot_items_done: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     applied_sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    catch_up_high_water_sequence: Mapped[int | None] = mapped_column(Integer)
     verification_sequence: Mapped[int | None] = mapped_column(Integer)
     lease_owner: Mapped[str | None] = mapped_column(String(128))
     lease_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
